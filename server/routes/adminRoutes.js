@@ -3,6 +3,9 @@ import Venue from '../models/Venue.js';
 import Slot from '../models/Slot.js';
 import Booking from '../models/Booking.js';
 import User from '../models/User.js';
+import Gate from '../models/Gate.js';
+import bcrypt from 'bcryptjs';
+import { randomBytes } from 'crypto';
 import { requireAdmin } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -110,4 +113,272 @@ router.get('/users', async (req, res) => {
   }
 });
 
+
+// Create a new GPS-authorized gate
+router.post('/gates', async (req, res) => {
+  try {
+    const {
+      venueId,
+      name,
+      type,
+      latitude,
+      longitude,
+      radiusMeters
+    } = req.body;
+
+    if (!venueId || !name || !type ||
+        latitude === undefined || longitude === undefined) {
+      return res.status(400).json({
+        success: false,
+        message: 'Venue, gate name, gate type, latitude and longitude are required'
+      });
+    }
+
+    if (!['entry', 'exit'].includes(type)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Gate type must be entry or exit'
+      });
+    }
+
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    const radius = radiusMeters === undefined ? 100 : Number(radiusMeters);
+
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 ||
+        !Number.isFinite(lng) || lng < -180 || lng > 180 ||
+        !Number.isFinite(radius) || radius < 10 || radius > 1000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid GPS coordinates or radius'
+      });
+    }
+
+    const venue = await Venue.findById(venueId);
+
+    if (!venue) {
+      return res.status(404).json({
+        success: false,
+        message: 'Venue not found'
+      });
+    }
+
+    let gateId;
+    let existingGate;
+
+    do {
+      gateId = `GATE-${randomBytes(4).toString('hex').toUpperCase()}`;
+      existingGate = await Gate.findOne({ gateId });
+    } while (existingGate);
+
+    const gateSecret = randomBytes(32).toString('base64url');
+    const credentialHash = await bcrypt.hash(gateSecret, 12);
+
+    const gate = await Gate.create({
+      gateId,
+      venueId,
+      name: name.trim(),
+      type,
+      latitude: lat,
+      longitude: lng,
+      radiusMeters: radius,
+      credentialHash
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Gate created successfully. Save the secret now; it will not be shown again.',
+      gate: {
+        id: gate._id,
+        gateId: gate.gateId,
+        venueId: gate.venueId,
+        name: gate.name,
+        type: gate.type,
+        latitude: gate.latitude,
+        longitude: gate.longitude,
+        radiusMeters: gate.radiusMeters,
+        isActive: gate.isActive
+      },
+      gateSecret
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+// List registered gates (never expose gate credentials)
+router.get('/gates', async (req, res) => {
+  try {
+    const gates = await Gate.find({})
+      .select('-credentialHash -__v')
+      .populate('venueId', 'name address city')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    res.json({
+      success: true,
+      count: gates.length,
+      gates
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+// Update gate details (credentials and venue association remain unchanged)
+router.put('/gates/:id', async (req, res) => {
+  try {
+    const { name, type, latitude, longitude, radiusMeters } = req.body;
+
+    const gate = await Gate.findById(req.params.id);
+
+    if (!gate) {
+      return res.status(404).json({
+        success: false,
+        message: 'Gate not found'
+      });
+    }
+
+    if (name !== undefined) {
+      if (typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Gate name cannot be empty'
+        });
+      }
+      gate.name = name.trim();
+    }
+
+    if (type !== undefined) {
+      if (!['entry', 'exit'].includes(type)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Gate type must be entry or exit'
+        });
+      }
+      gate.type = type;
+    }
+
+    const lat = latitude === undefined ? gate.latitude : Number(latitude);
+    const lng = longitude === undefined ? gate.longitude : Number(longitude);
+    const radius = radiusMeters === undefined
+      ? gate.radiusMeters
+      : Number(radiusMeters);
+
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 ||
+        !Number.isFinite(lng) || lng < -180 || lng > 180 ||
+        !Number.isFinite(radius) || radius < 10 || radius > 1000) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid GPS coordinates or radius'
+      });
+    }
+
+    gate.latitude = lat;
+    gate.longitude = lng;
+    gate.radiusMeters = radius;
+
+    await gate.save();
+
+    res.json({
+      success: true,
+      message: 'Gate updated successfully',
+      gate: {
+        id: gate._id,
+        gateId: gate.gateId,
+        venueId: gate.venueId,
+        name: gate.name,
+        type: gate.type,
+        latitude: gate.latitude,
+        longitude: gate.longitude,
+        radiusMeters: gate.radiusMeters,
+        isActive: gate.isActive
+      }
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+// Enable or disable a gate
+router.patch('/gates/:id/status', async (req, res) => {
+  try {
+    const { isActive } = req.body;
+
+    if (typeof isActive !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        message: 'isActive must be true or false'
+      });
+    }
+
+    const gate = await Gate.findById(req.params.id);
+
+    if (!gate) {
+      return res.status(404).json({
+        success: false,
+        message: 'Gate not found'
+      });
+    }
+
+    gate.isActive = isActive;
+    await gate.save();
+
+    res.json({
+      success: true,
+      message: `Gate ${isActive ? 'enabled' : 'disabled'} successfully`,
+      gate: {
+        id: gate._id,
+        gateId: gate.gateId,
+        name: gate.name,
+        isActive: gate.isActive
+      }
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+// Reset a gate's permanent credential
+router.post('/gates/:id/reset-credential', async (req, res) => {
+  try {
+    const gate = await Gate.findById(req.params.id);
+
+    if (!gate) {
+      return res.status(404).json({
+        success: false,
+        message: 'Gate not found'
+      });
+    }
+
+    const gateSecret = randomBytes(32).toString('base64url');
+    gate.credentialHash = await bcrypt.hash(gateSecret, 12);
+
+    await gate.save();
+
+    res.json({
+      success: true,
+      message: 'Gate credential reset successfully. Save the new secret now; it will not be shown again.',
+      gateId: gate.gateId,
+      gateSecret
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
 export default router;

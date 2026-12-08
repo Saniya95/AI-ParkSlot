@@ -24,12 +24,22 @@ const bookingSchema = new mongoose.Schema({
   totalAmount: { type: Number, required: true },
   overtimeFee: { type: Number, default: 0 },
   finalAmount: { type: Number, default: 0 },
+  paidAmount: { type: Number, default: 0 },
   paymentStatus: { 
     type: String, 
-    enum: ['paid', 'pending', 'settled', 'refunded'], 
-    default: 'paid' 
+    enum: ['unpaid', 'pending', 'paid', 'settled', 'failed', 'refunded'], 
+    default: 'unpaid' 
   },
-  paymentMethod: { type: String, default: 'UPI' },
+  paymentMethod: { type: String, default: 'PAY_AT_EXIT' },
+  razorpayOrderId: { type: String, default: '' },
+  pendingOrderAmount: { type: Number, default: 0 },
+  razorpayPaymentId: { type: String, default: '' },
+  paymentReference: { type: String, default: '' },
+  paymentConfirmedAt: { type: Date, default: null },
+  cashRequestedAt: { type: Date, default: null },
+  cashConfirmedBy: { type: String, default: '' },
+  cashConfirmedById: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  lastPaymentError: { type: String, default: '' },
   status: { 
     type: String, 
     enum: ['booked', 'active', 'completed', 'cancelled', 'expired', 'no_show'], 

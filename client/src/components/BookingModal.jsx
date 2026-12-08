@@ -28,7 +28,6 @@ export default function BookingModal({
   const [vehicleNumber, setVehicleNumber] = useState(currentUser?.vehicleNumber || '');
   const [vehicleType, setVehicleType] = useState(slot.type || 'car');
   const [durationHours, setDurationHours] = useState(2);
-  const [paymentMethod, setPaymentMethod] = useState('UPI');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [confirmedBooking, setConfirmedBooking] = useState(null);
@@ -96,8 +95,7 @@ export default function BookingModal({
           vehicleNumber: vehicleNumber.toUpperCase().trim(),
           vehicleType,
           startTime: startTime.toISOString(),
-          estimatedHours: durationHours,
-          paymentMethod
+          estimatedHours: durationHours
         })
       });
 
@@ -264,33 +262,19 @@ export default function BookingModal({
                 </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.35rem' }}>
-                    Estimated Parking Duration
-                  </label>
-                  <select value={durationHours} onChange={(e) => setDurationHours(Number(e.target.value))}>
-                    <option value={1}>1 Hour</option>
-                    <option value={2}>2 Hours (Standard)</option>
-                    <option value={3}>3 Hours</option>
-                    <option value={4}>4 Hours</option>
-                    <option value={6}>6 Hours (Half Day)</option>
-                    <option value={8}>8 Hours (Full Shift)</option>
-                    <option value={12}>12 Hours</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.35rem' }}>
-                    Payment Mode
-                  </label>
-                  <select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)}>
-                    <option value="UPI">UPI (GPay / PhonePe / Paytm)</option>
-                    <option value="FastTag">FastTag Auto-Debit</option>
-                    <option value="Card">Debit / Credit Card</option>
-                    <option value="Cash">Cash at Kiosk</option>
-                  </select>
-                </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.35rem' }}>
+                  Estimated Parking Duration
+                </label>
+                <select value={durationHours} onChange={(e) => setDurationHours(Number(e.target.value))}>
+                  <option value={1}>1 Hour</option>
+                  <option value={2}>2 Hours (Standard)</option>
+                  <option value={3}>3 Hours</option>
+                  <option value={4}>4 Hours</option>
+                  <option value={6}>6 Hours (Half Day)</option>
+                  <option value={8}>8 Hours (Full Shift)</option>
+                  <option value={12}>12 Hours</option>
+                </select>
               </div>
 
               {/* Price Breakdown Card */}
@@ -300,12 +284,15 @@ export default function BookingModal({
                   <span style={{ color: 'var(--text-main)' }}>₹{rate} / hour</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', marginBottom: '0.5rem' }}>
-                  <span style={{ color: 'var(--text-muted)' }}>Duration:</span>
+                  <span style={{ color: 'var(--text-muted)' }}>Estimated Duration:</span>
                   <span style={{ color: 'var(--text-main)' }}>{durationHours} Hours</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '1.05rem', fontWeight: 800, borderTop: '1px solid var(--border-subtle)', paddingTop: '0.5rem' }}>
-                  <span style={{ color: 'var(--text-main)' }}>Total Payable:</span>
-                  <span style={{ color: 'var(--color-vacant)' }}>₹{totalAmount}</span>
+                  <span style={{ color: 'var(--text-main)' }}>Estimated Base Fee:</span>
+                  <span style={{ color: 'var(--accent-ai)' }}>₹{totalAmount}</span>
+                </div>
+                <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)', marginTop: '0.4rem' }}>
+                  No payment required now. Final bill (including any overtime) is payable at exit.
                 </div>
               </div>
 
@@ -315,7 +302,7 @@ export default function BookingModal({
                 className="btn btn-primary"
                 style={{ padding: '0.85rem', fontSize: '1rem', marginTop: '0.5rem' }}
               >
-                {loading ? 'Securing Slot & Generating Dual QRs...' : `Confirm & Pay ₹${totalAmount}`}
+                {loading ? 'Securing Slot & Generating Dual QRs...' : 'Confirm Reservation (Pay at Exit)'}
               </button>
             </form>
           ) : (
@@ -339,9 +326,9 @@ export default function BookingModal({
                   <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>Vehicle Plate:</span>
                   <strong style={{ fontFamily: 'monospace', color: 'var(--text-main)' }}>{confirmedBooking.vehicleNumber}</strong>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>Payment Status:</span>
-                  <span className="badge badge-vacant">₹{confirmedBooking.totalAmount} Paid via {confirmedBooking.paymentMethod}</span>
+                  <span className="badge badge-reserved">Unpaid – Reserved • ₹{confirmedBooking.totalAmount} Due at Exit</span>
                 </div>
               </div>
 

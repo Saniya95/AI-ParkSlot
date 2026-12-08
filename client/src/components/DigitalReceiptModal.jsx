@@ -178,6 +178,20 @@ export default function DigitalReceiptModal({ receipt, onClose }) {
             border: '1px solid rgba(255, 255, 255, 0.06)'
           }}>
             <div>
+              <span style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'block' }}>Customer / Driver</span>
+              <span style={{ fontSize: '0.92rem', fontWeight: 700, color: '#f8fafc', display: 'block' }}>
+                {receipt.userName || 'Driver'}
+              </span>
+            </div>
+
+            <div>
+              <span style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'block' }}>Booking ID</span>
+              <span style={{ fontSize: '0.92rem', fontWeight: 700, fontFamily: 'monospace', color: '#38bdf8', display: 'block' }}>
+                {receipt.bookingCode}
+              </span>
+            </div>
+
+            <div>
               <span style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'block' }}>Vehicle Plate</span>
               <span style={{ fontSize: '1rem', fontWeight: 800, color: '#f8fafc', letterSpacing: '0.02em' }}>
                 {receipt.vehicleNumber}
@@ -193,7 +207,7 @@ export default function DigitalReceiptModal({ receipt, onClose }) {
                 Slot {receipt.slotNumber}
               </span>
               <span style={{ fontSize: '0.72rem', color: '#94a3b8', display: 'block' }}>
-                Ref: {receipt.bookingCode}
+                Generated: {formatDateTime(receipt.createdAt)}
               </span>
             </div>
 
@@ -251,8 +265,8 @@ export default function DigitalReceiptModal({ receipt, onClose }) {
             fontSize: '0.84rem'
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.35rem' }}>
-              <span style={{ color: '#94a3b8' }}>Prepaid Advance:</span>
-              <span style={{ color: '#e2e8f0' }}>₹{receipt.advancePaid}</span>
+              <span style={{ color: '#94a3b8' }}>Base Parking Charges:</span>
+              <span style={{ color: '#e2e8f0' }}>₹{receipt.baseAmount || receipt.advancePaid || 0}</span>
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.35rem' }}>
@@ -277,9 +291,9 @@ export default function DigitalReceiptModal({ receipt, onClose }) {
               <span style={{ color: '#38bdf8' }}>₹{receipt.totalPaid}</span>
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '0.35rem', fontSize: '0.72rem', color: '#64748b' }}>
-              <span>Method: {receipt.paymentMethod || 'UPI'}</span>
-              <span>Ref: {receipt.transactionRef}</span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '0.45rem', fontSize: '0.72rem', color: '#94a3b8', flexWrap: 'wrap', gap: '0.35rem' }}>
+              <span>Method: <strong style={{ color: '#e2e8f0' }}>{(receipt.paymentMethod || 'RAZORPAY').toUpperCase()}</strong> ({(receipt.paymentStatus || 'PAID').toUpperCase()})</span>
+              <span>Ref: <strong style={{ fontFamily: 'monospace', color: '#38bdf8' }}>{receipt.transactionRef}</strong></span>
             </div>
           </div>
 

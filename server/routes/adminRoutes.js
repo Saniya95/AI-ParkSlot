@@ -5,14 +5,154 @@ import Booking from '../models/Booking.js';
 import User from '../models/User.js';
 import Gate from '../models/Gate.js';
 import Receipt from '../models/Receipt.js';
-import { calculateExitCharges } from './receiptRoutes.js';
+import { calculateExitCharges, upsertDigitalReceiptForBooking } from './receiptRoutes.js';
 import bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
-import { requireAdmin } from '../middleware/authMiddleware.js';
+import { requireAdmin, requireStaff } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
-// Enforce administrator role authorization for all admin endpoints
+// ==============================================================================
+// STAFF / ADMIN CASH PAYMENT CONFIRMATION ENDPOINTS
+// Accessible by authorized admin or attendant accounts
+// ==============================================================================
+
+// View active bookings awaiting cash payment confirmation
+router.get('/pending-cash', requireStaff, async (req, res) => {
+  try {
+    const pendingCashBookings = await Booking.find({
+      status: 'active',
+      paymentMethod: 'CASH',
+      paymentStatus: 'pending'
+    })
+      .populate('venueId', 'name address city')
+      .populate('slotId', 'slotNumber floor section')
+      .sort({ cashRequestedAt: -1, createdAt: -1 });
+
+    const now = new Date();
+    const enriched = pendingCashBookings.map((b) => {
+      const calc = calculateExitCharges(b, now);
+      return {
+        _id: b._id,
+        bookingCode: b.bookingCode,
+        userName: b.userName,
+        userPhone: b.userPhone,
+        vehicleNumber: b.vehicleNumber,
+        vehicleType: b.vehicleType,
+        slotNumber: b.slotNumber,
+        venueName: b.venueId?.name || 'AI ParkSlot Venue',
+        venueId: b.venueId,
+        checkInTime: b.checkInTime || b.startTime,
+        cashRequestedAt: b.cashRequestedAt,
+        durationHours: calc.durationHours,
+        durationMinutes: calc.durationMinutes,
+        baseAmount: calc.baseAmount,
+        overtimeFee: calc.overtimeFee,
+        amountDue: calc.amountDue,
+        finalAmount: calc.finalAmount,
+        paymentMethod: b.paymentMethod,
+        paymentStatus: b.paymentStatus
+      };
+    });
+
+    res.json({
+      success: true,
+      count: enriched.length,
+      pendingCashBookings: enriched
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Confirm cash received for a pending cash booking (prevents duplicate confirmation)
+router.post('/bookings/:id/confirm-cash', requireStaff, async (req, res) => {
+  try {
+    const booking = await Booking.findById(req.params.id).populate('venueId').populate('slotId');
+    if (!booking) {
+      return res.status(404).json({ success: false, message: 'Booking not found.' });
+    }
+
+    const now = new Date();
+    const calculation = calculateExitCharges(booking, now);
+
+    if ((booking.paymentStatus === 'paid' || booking.paymentStatus === 'settled') && calculation.amountDue <= 0) {
+      return res.status(409).json({
+        success: false,
+        message: 'Cash payment has already been confirmed for this booking. Repeated confirmation is not allowed.'
+      });
+    }
+
+    if (booking.status !== 'active') {
+      return res.status(400).json({
+        success: false,
+        message: `Cash payment can only be confirmed for active parked bookings (current status: '${booking.status}').`
+      });
+    }
+
+    if (booking.paymentMethod !== 'CASH' || booking.paymentStatus !== 'pending') {
+      return res.status(400).json({
+        success: false,
+        message: 'This booking is not awaiting offline cash confirmation.'
+      });
+    }
+
+    const cashRef = `CASH-${booking.bookingCode.replace('APS-', '')}-${randomBytes(2).toString('hex').toUpperCase()}`;
+    const staffIdentity = `${req.user.name} (${req.user.role})`;
+
+    const updatedBooking = await Booking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        status: 'active',
+        paymentMethod: 'CASH',
+        paymentStatus: 'pending'
+      },
+      {
+        $set: {
+          paymentStatus: 'paid',
+          paidAmount: calculation.finalAmount,
+          actualHours: calculation.durationHours,
+          overtimeFee: calculation.overtimeFee,
+          finalAmount: calculation.finalAmount,
+          paymentReference: cashRef,
+          paymentConfirmedAt: now,
+          cashConfirmedBy: staffIdentity,
+          cashConfirmedById: req.user._id
+        }
+      },
+      { new: true }
+    ).populate('venueId').populate('slotId');
+
+    if (!updatedBooking) {
+      return res.status(409).json({
+        success: false,
+        message: 'Cash payment was already confirmed concurrently or booking state changed.'
+      });
+    }
+
+    const receipt = await upsertDigitalReceiptForBooking({
+      booking: updatedBooking,
+      calculation,
+      paymentMethod: 'CASH',
+      paymentStatus: 'paid',
+      transactionRef: cashRef,
+      now,
+      exitCleared: false
+    });
+
+    res.json({
+      success: true,
+      message: `Cash payment of ₹${calculation.amountDue} confirmed by ${staffIdentity}. Exit is now eligible.`,
+      booking: updatedBooking,
+      receipt,
+      calculation
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Enforce administrator role authorization for all remaining admin endpoints
 router.use(requireAdmin);
 
 // Admin Dashboard Summary Statistics
@@ -44,12 +184,17 @@ router.get('/stats', async (req, res) => {
     const totalAdvance = advanceAggregation[0]?.totalAdvance || 0;
 
     const overtimeAggregation = await Booking.aggregate([
-      { $match: { paymentStatus: 'settled', overtimeFee: { $gt: 0 } } },
+      { $match: { paymentStatus: { $in: ['paid', 'settled'] }, overtimeFee: { $gt: 0 } } },
       { $group: { _id: null, totalOvertime: { $sum: '$overtimeFee' } } }
     ]);
     const totalOvertime = overtimeAggregation[0]?.totalOvertime || 0;
 
     const totalCompletedReceipts = await Receipt.countDocuments();
+    const pendingCashCount = await Booking.countDocuments({
+      status: 'active',
+      paymentMethod: 'CASH',
+      paymentStatus: 'pending'
+    });
 
     // Active vehicles currently inside parking with live calculated timer & bill
     const activeVehicles = await Booking.find({ status: 'active' })
@@ -67,8 +212,8 @@ router.get('/stats', async (req, res) => {
       const liveEstimatedCost = Math.round(hoursDecimal * (b.ratePerHour || 40));
 
       const calc = calculateExitCharges(b, now);
-      if (calc.overtimeFee > 0) {
-        totalPendingOvertime += calc.overtimeFee;
+      if (calc.amountDue > 0) {
+        totalPendingOvertime += calc.amountDue;
         pendingCount += 1;
       }
 
@@ -77,6 +222,7 @@ router.get('/stats', async (req, res) => {
         minutesParked,
         liveEstimatedCost,
         pendingOvertimeFee: calc.overtimeFee,
+        amountDue: calc.amountDue,
         isOvertime: calc.isOvertime
       };
     });
@@ -100,6 +246,7 @@ router.get('/stats', async (req, res) => {
         totalOvertimeCollections: totalOvertime,
         totalPendingPayments: totalPendingOvertime,
         pendingVehiclesCount: pendingCount,
+        pendingCashCount,
         totalCompletedReceipts
       },
       activeVehicles: enrichedActive

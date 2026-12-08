@@ -27,7 +27,8 @@ import {
   Unlock,
   ShieldCheck,
   FileText,
-  CheckCircle2
+  CheckCircle2,
+  Banknote
 } from 'lucide-react';
 import ReceiptVerifier from './ReceiptVerifier';
 import DigitalReceiptModal from './DigitalReceiptModal';
@@ -156,12 +157,65 @@ export default function AdminDashboard({ venues, onRefreshAll, authToken }) {
     }
   };
 
+  // Pending Cash Payments state
+  const [pendingCashList, setPendingCashList] = useState([]);
+  const [loadingPendingCash, setLoadingPendingCash] = useState(false);
+  const [confirmingCashId, setConfirmingCashId] = useState(null);
+  const [cashActionMessage, setCashActionMessage] = useState('');
+  const [cashActionError, setCashActionError] = useState('');
+
+  const fetchPendingCash = async () => {
+    setLoadingPendingCash(true);
+    try {
+      const res = await fetch('/api/admin/pending-cash', {
+        headers: authToken ? { 'Authorization': `Bearer ${authToken}` } : {}
+      });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.pendingCashBookings)) {
+        setPendingCashList(data.pendingCashBookings);
+      }
+    } catch (err) {
+      console.error('Failed to fetch pending cash bookings:', err);
+    } finally {
+      setLoadingPendingCash(false);
+    }
+  };
+
+  const handleConfirmCashReceived = async (bookingId) => {
+    setConfirmingCashId(bookingId);
+    setCashActionError('');
+    setCashActionMessage('');
+    try {
+      const res = await fetch(`/api/admin/bookings/${bookingId}/confirm-cash`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
+        }
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Failed to confirm cash payment.');
+      }
+      setCashActionMessage(data.message);
+      fetchPendingCash();
+      fetchStats();
+      fetchReceiptsSummary();
+      if (onRefreshAll) onRefreshAll();
+    } catch (err) {
+      setCashActionError(err.message || 'Error confirming cash payment.');
+    } finally {
+      setConfirmingCashId(null);
+    }
+  };
+
   useEffect(() => {
     fetchStats();
     fetchAdminVenues();
     fetchUsers();
     fetchGates();
     fetchReceiptsSummary();
+    fetchPendingCash();
     if (selectedVenueId) fetchVenueSlots(selectedVenueId);
   }, [selectedVenueId, authToken]);
 
@@ -658,6 +712,7 @@ export default function AdminDashboard({ venues, onRefreshAll, authToken }) {
             fetchAdminVenues();
             fetchGates();
             fetchReceiptsSummary();
+            fetchPendingCash();
           }} 
           className="btn btn-secondary btn-sm"
         >
@@ -707,15 +762,15 @@ export default function AdminDashboard({ venues, onRefreshAll, authToken }) {
             <div style={{ fontSize: '1.6rem', fontWeight: 800, color: 'var(--accent-ai)' }}>
               ₹{stats.stats.totalRevenue}
             </div>
-            <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Settled digital payments</span>
+            <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Settled & Cash confirmed</span>
           </div>
 
           <div className="card" style={{ padding: '1rem', borderLeft: '3px solid #38bdf8' }}>
-            <span style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>Advance Payments</span>
+            <span style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>Base Parking Collected</span>
             <div style={{ fontSize: '1.6rem', fontWeight: 800, color: '#38bdf8' }}>
               ₹{stats.stats.totalAdvancePayments ?? receiptsSummary?.stats?.totalAdvance ?? 0}
             </div>
-            <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Prepaid reservation fees</span>
+            <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Confirmed exit base fees</span>
           </div>
 
           <div className="card" style={{ padding: '1rem', borderLeft: '3px solid #10b981' }}>
@@ -727,12 +782,12 @@ export default function AdminDashboard({ venues, onRefreshAll, authToken }) {
           </div>
 
           <div className="card" style={{ padding: '1rem', borderLeft: '3px solid #f43f5e' }}>
-            <span style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>Pending Overtime</span>
+            <span style={{ fontSize: '0.78rem', color: 'var(--text-dim)', display: 'block', marginBottom: '0.25rem' }}>Pending Exit Dues</span>
             <div style={{ fontSize: '1.6rem', fontWeight: 800, color: '#f43f5e' }}>
               ₹{stats.stats.totalPendingPayments ?? receiptsSummary?.stats?.totalPendingOvertime ?? 0}
             </div>
             <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-              {stats.stats.pendingVehiclesCount || 0} active vehicle(s) overstayed
+              {stats.stats.pendingVehiclesCount || 0} active vehicle(s) unpaid
             </span>
           </div>
 
@@ -1178,6 +1233,127 @@ export default function AdminDashboard({ venues, onRefreshAll, authToken }) {
               <span>Register First Gate</span>
             </button>
           </div>
+        )}
+      </div>
+
+      {/* Pending Cash Payments Confirmation Section */}
+      <div className="card" style={{ marginBottom: '1.5rem', overflowX: 'auto' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.75rem' }}>
+          <div>
+            <h3 style={{ fontSize: '1.15rem', fontWeight: 700, color: 'var(--text-main)', margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Banknote size={18} color="#f59e0b" />
+              <span>Pending Cash Payments (Exit Confirmation)</span>
+            </h3>
+            <p style={{ fontSize: '0.78rem', color: 'var(--text-dim)', margin: 0 }}>
+              Verify cash received at the exit booth before the driver can complete exit clearance.
+            </p>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <span className="badge badge-reserved">
+              {pendingCashList.length} Pending Cash
+            </span>
+            <button
+              onClick={fetchPendingCash}
+              disabled={loadingPendingCash}
+              className="btn btn-secondary btn-sm"
+              style={{ padding: '0.35rem 0.65rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+            >
+              <RefreshCw size={13} className={loadingPendingCash ? 'spin' : ''} />
+              <span>Refresh</span>
+            </button>
+          </div>
+        </div>
+
+        {cashActionMessage && (
+          <div style={{
+            background: 'rgba(16, 185, 129, 0.14)',
+            border: '1px solid rgba(16, 185, 129, 0.35)',
+            color: '#34d399',
+            padding: '0.65rem 0.9rem',
+            borderRadius: '8px',
+            fontSize: '0.82rem',
+            marginBottom: '1rem',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.45rem'
+          }}>
+            <CheckCircle size={15} />
+            <span>{cashActionMessage}</span>
+          </div>
+        )}
+
+        {cashActionError && (
+          <div style={{
+            background: 'rgba(239, 68, 68, 0.14)',
+            border: '1px solid rgba(239, 68, 68, 0.35)',
+            color: '#f87171',
+            padding: '0.65rem 0.9rem',
+            borderRadius: '8px',
+            fontSize: '0.82rem',
+            marginBottom: '1rem',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.45rem'
+          }}>
+            <AlertCircle size={15} />
+            <span>{cashActionError}</span>
+          </div>
+        )}
+
+        {pendingCashList.length > 0 ? (
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
+            <thead>
+              <tr style={{ borderBottom: '1px solid var(--border-subtle)', textAlign: 'left', color: 'var(--text-dim)' }}>
+                <th style={{ padding: '0.65rem 0.5rem' }}>Booking ID</th>
+                <th style={{ padding: '0.65rem 0.5rem' }}>Customer</th>
+                <th style={{ padding: '0.65rem 0.5rem' }}>Vehicle</th>
+                <th style={{ padding: '0.65rem 0.5rem' }}>Venue & Slot</th>
+                <th style={{ padding: '0.65rem 0.5rem' }}>Amount Due</th>
+                <th style={{ padding: '0.65rem 0.5rem', textAlign: 'right' }}>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pendingCashList.map((item) => (
+                <tr key={item._id} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                  <td style={{ padding: '0.7rem 0.5rem', fontFamily: 'monospace', fontWeight: 700, color: 'var(--accent-ai)' }}>
+                    {item.bookingCode}
+                  </td>
+                  <td style={{ padding: '0.7rem 0.5rem' }}>
+                    <strong style={{ color: 'var(--text-main)', display: 'block' }}>{item.userName}</strong>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>{item.userPhone}</span>
+                  </td>
+                  <td style={{ padding: '0.7rem 0.5rem', fontFamily: 'monospace', fontWeight: 700, color: 'var(--text-main)' }}>
+                    {item.vehicleNumber}
+                  </td>
+                  <td style={{ padding: '0.7rem 0.5rem' }}>
+                    <strong style={{ color: 'var(--text-main)', display: 'block' }}>{item.venueName}</strong>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>Slot {item.slotNumber} • {item.durationHours}h</span>
+                  </td>
+                  <td style={{ padding: '0.7rem 0.5rem' }}>
+                    <strong style={{ color: '#f59e0b', fontSize: '0.95rem' }}>₹{item.amountDue}</strong>
+                    <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)', display: 'block' }}>
+                      Base ₹{item.baseAmount}{item.overtimeFee > 0 ? ` + OT ₹${item.overtimeFee}` : ''}
+                    </span>
+                  </td>
+                  <td style={{ padding: '0.7rem 0.5rem', textAlign: 'right' }}>
+                    <button
+                      onClick={() => handleConfirmCashReceived(item._id)}
+                      disabled={confirmingCashId === item._id}
+                      className="btn btn-success btn-sm"
+                      style={{ fontSize: '0.75rem', padding: '0.38rem 0.75rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+                    >
+                      <CheckCircle size={13} />
+                      <span>{confirmingCashId === item._id ? 'Confirming...' : 'Confirm Cash Received'}</span>
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p style={{ color: 'var(--text-dim)', fontSize: '0.84rem', margin: '0.25rem 0' }}>
+            {loadingPendingCash ? 'Checking pending cash payments...' : 'No pending offline cash payments awaiting confirmation.'}
+          </p>
         )}
       </div>
 

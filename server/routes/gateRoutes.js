@@ -9,7 +9,7 @@ import Booking from '../models/Booking.js';
 import Slot from '../models/Slot.js';
 import Venue from '../models/Venue.js';
 import Receipt from '../models/Receipt.js';
-import { generateReceiptQrCode } from '../services/qrService.js';
+import { calculateExitCharges, upsertDigitalReceiptForBooking } from './receiptRoutes.js';
 import { requireAuth, requireGate, getGateJwtSecret } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -578,44 +578,42 @@ const handleCustomerAuthorization = async (req, res, expectedAction = null) => {
         });
       }
 
-      const checkIn = new Date(booking.checkInTime || booking.startTime);
-      const durationMs = Math.max(0, now.getTime() - checkIn.getTime());
-      const durationMinutes = Math.max(1, Math.round(durationMs / 60000));
-      const estimatedMinutes = (Number(booking.estimatedHours) || 2) * 60;
-      const graceMinutes = booking.gracePeriodMinutes !== undefined ? Number(booking.gracePeriodMinutes) : 30;
-      const allowedMinutes = estimatedMinutes + graceMinutes;
+      const exitCalc = calculateExitCharges(booking, now);
 
-      let preCalculatedOvertime = 0;
-      if (durationMinutes > allowedMinutes) {
-        const extraMinutes = durationMinutes - estimatedMinutes;
-        const extraHours = Math.ceil(extraMinutes / 60);
-        preCalculatedOvertime = extraHours * (Number(booking.ratePerHour) || 40);
-      }
-
-      // CRITICAL SECURITY FIX: GPS exit must never bypass payment verification!
-      if (preCalculatedOvertime > 0 && booking.paymentStatus !== 'settled') {
+      // CRITICAL SECURITY FIX: GPS exit must never bypass payment verification (base or overtime)!
+      if (exitCalc.amountDue > 0) {
         await session.abortTransaction();
         await session.endSession();
+
+        const nextStatus = booking.paymentStatus === 'paid' ? 'pending' : (booking.paymentStatus || 'unpaid');
 
         // Persist outstanding dues on the booking outside the aborted transaction
         const updatedDues = await Booking.findByIdAndUpdate(
           booking._id,
           {
             $set: {
-              overtimeFee: preCalculatedOvertime,
-              finalAmount: (Number(booking.totalAmount) || 0) + preCalculatedOvertime,
-              paymentStatus: 'pending'
+              overtimeFee: exitCalc.overtimeFee,
+              finalAmount: exitCalc.finalAmount,
+              paymentStatus: nextStatus
             }
           },
           { new: true }
         );
 
+        const isCashPending = booking.paymentMethod === 'CASH' && nextStatus === 'pending';
+
         return res.status(402).json({
           success: false,
-          message: `GPS EXIT BLOCKED: Outstanding overtime balance of ₹${preCalculatedOvertime} must be settled before exit barrier clearance.`,
-          overtimeFee: preCalculatedOvertime,
-          finalAmount: updatedDues ? updatedDues.finalAmount : (Number(booking.totalAmount) || 0) + preCalculatedOvertime,
-          paymentStatus: 'pending'
+          paymentRequired: true,
+          message: isCashPending
+            ? `GPS EXIT BLOCKED: Cash payment of ₹${exitCalc.amountDue} is pending Admin/Attendant confirmation.`
+            : `GPS EXIT BLOCKED: Outstanding balance of ₹${exitCalc.amountDue} must be paid before exit barrier clearance.`,
+          baseAmount: exitCalc.baseAmount,
+          overtimeFee: exitCalc.overtimeFee,
+          finalAmount: updatedDues ? updatedDues.finalAmount : exitCalc.finalAmount,
+          amountDue: exitCalc.amountDue,
+          paymentStatus: nextStatus,
+          paymentMethod: booking.paymentMethod
         });
       }
     }
@@ -688,50 +686,33 @@ const handleCustomerAuthorization = async (req, res, expectedAction = null) => {
       });
     } else {
       // Exit state transition
+      const finalExitCalc = calculateExitCharges(booking, now);
       booking.status = 'completed';
       booking.checkOutTime = now;
       booking.checkedOutBy = `GPS Gate: ${gate.name} (${gate.gateId})`;
+      booking.actualHours = finalExitCalc.durationHours;
+      booking.overtimeFee = finalExitCalc.overtimeFee;
+      booking.finalAmount = finalExitCalc.finalAmount;
 
-      const checkIn = new Date(booking.checkInTime || booking.startTime);
-      const durationMs = Math.max(0, now.getTime() - checkIn.getTime());
-      const durationHours = Math.max(0.5, Math.ceil(durationMs / (1000 * 60 * 60) * 10) / 10);
-      booking.actualHours = durationHours;
-
-      const durationMinutes = Math.max(1, Math.round(durationMs / 60000));
-      const estimatedMinutes = (Number(booking.estimatedHours) || 2) * 60;
-      const graceMinutes = booking.gracePeriodMinutes !== undefined ? Number(booking.gracePeriodMinutes) : 30;
-      const allowedMinutes = estimatedMinutes + graceMinutes;
-
-      let overtimeFee = 0;
-      if (durationMinutes > allowedMinutes) {
-        const extraMinutes = durationMinutes - estimatedMinutes;
-        const extraHours = Math.ceil(extraMinutes / 60);
-        overtimeFee = extraHours * (Number(booking.ratePerHour) || 40);
+      if (!booking.paidAmount || booking.paidAmount <= 0) {
+        booking.paidAmount = finalExitCalc.finalAmount;
       }
-      booking.overtimeFee = overtimeFee;
-      booking.finalAmount = (Number(booking.totalAmount) || 0) + overtimeFee;
-
-      // CRITICAL SECURITY FIX: Never mark paymentStatus = 'settled' if overtime was unpaid
-      if (overtimeFee === 0) {
+      if (!(booking.paymentMethod === 'CASH' && booking.paymentStatus === 'paid')) {
         booking.paymentStatus = 'settled';
       }
       await booking.save({ session });
 
-      // Mark any existing PAID digital receipt as used
-      await Receipt.updateMany(
-        { bookingId: booking._id, status: 'valid', paymentStatus: { $in: ['paid', 'settled'] } },
-        {
-          $set: {
-            status: 'used',
-            exitCleared: true,
-            exitClearedAt: now,
-            checkOutTime: now,
-            verifiedBy: `GPS Gate: ${gate.name} (${gate.gateId})`,
-            verifiedAt: now
-          }
-        },
-        { session }
-      );
+      await upsertDigitalReceiptForBooking({
+        booking,
+        calculation: finalExitCalc,
+        paymentMethod: booking.paymentMethod || 'Prepaid',
+        paymentStatus: booking.paymentStatus,
+        transactionRef: booking.paymentReference || booking.razorpayPaymentId || booking.bookingCode,
+        now,
+        exitCleared: true,
+        verifiedBy: `GPS Gate: ${gate.name} (${gate.gateId})`,
+        session
+      });
 
       slot = await Slot.findById(booking.slotId?._id || booking.slotId).session(session);
       if (slot) {
@@ -1191,45 +1172,43 @@ const handleDirectCustomerGpsExit = async (req, res) => {
       });
     }
 
-    // 4. Overtime Calculation & Payment Settlement Verification
-    const checkIn = new Date(booking.checkInTime || booking.startTime);
-    const durationMs = Math.max(0, now.getTime() - checkIn.getTime());
-    const durationMinutes = Math.max(1, Math.round(durationMs / 60000));
-    const estimatedMinutes = (Number(booking.estimatedHours) || 2) * 60;
-    const graceMinutes = booking.gracePeriodMinutes !== undefined ? Number(booking.gracePeriodMinutes) : 30;
-    const allowedMinutes = estimatedMinutes + graceMinutes;
+    // 4. Billing Calculation & Payment Confirmation Verification
+    const exitCalc = calculateExitCharges(booking, now);
 
-    let preCalculatedOvertime = 0;
-    if (durationMinutes > allowedMinutes) {
-      const extraMinutes = durationMinutes - estimatedMinutes;
-      const extraHours = Math.ceil(extraMinutes / 60);
-      preCalculatedOvertime = extraHours * (Number(booking.ratePerHour) || 40);
-    }
-
-    // CRITICAL SECURITY FIX: Direct GPS exit must never bypass payment verification!
-    if (preCalculatedOvertime > 0 && booking.paymentStatus !== 'settled') {
+    // CRITICAL SECURITY FIX: Direct GPS exit must never bypass payment verification (base or overtime)!
+    if (exitCalc.amountDue > 0) {
       await session.abortTransaction();
       await session.endSession();
+
+      const nextStatus = booking.paymentStatus === 'paid' ? 'pending' : (booking.paymentStatus || 'unpaid');
 
       // Persist outstanding dues on the booking outside the aborted transaction
       const updatedDues = await Booking.findByIdAndUpdate(
         booking._id,
         {
           $set: {
-            overtimeFee: preCalculatedOvertime,
-            finalAmount: (Number(booking.totalAmount) || 0) + preCalculatedOvertime,
-            paymentStatus: 'pending'
+            overtimeFee: exitCalc.overtimeFee,
+            finalAmount: exitCalc.finalAmount,
+            paymentStatus: nextStatus
           }
         },
         { new: true }
       );
 
+      const isCashPending = booking.paymentMethod === 'CASH' && nextStatus === 'pending';
+
       return res.status(402).json({
         success: false,
-        message: `GPS EXIT BLOCKED: Outstanding overtime balance of ₹${preCalculatedOvertime} must be settled before exit barrier clearance.`,
-        overtimeFee: preCalculatedOvertime,
-        finalAmount: updatedDues ? updatedDues.finalAmount : (Number(booking.totalAmount) || 0) + preCalculatedOvertime,
-        paymentStatus: 'pending'
+        paymentRequired: true,
+        message: isCashPending
+          ? `GPS EXIT BLOCKED: Cash payment of ₹${exitCalc.amountDue} is pending Admin/Attendant confirmation.`
+          : `GPS EXIT BLOCKED: Payment of ₹${exitCalc.amountDue} must be confirmed before exit barrier clearance.`,
+        baseAmount: exitCalc.baseAmount,
+        overtimeFee: exitCalc.overtimeFee,
+        finalAmount: updatedDues ? updatedDues.finalAmount : exitCalc.finalAmount,
+        amountDue: exitCalc.amountDue,
+        paymentStatus: nextStatus,
+        paymentMethod: booking.paymentMethod
       });
     }
 
@@ -1349,97 +1328,38 @@ const handleDirectCustomerGpsExit = async (req, res) => {
       });
     }
 
-    // 6. Atomic state transitions: complete booking, update checkout time, release slot
+    // 6. Atomic state transitions: complete booking, update checkout time, ensure receipt, release slot
     booking.status = 'completed';
     booking.checkOutTime = now;
     booking.checkedOutBy = verifiedGate?.name 
       ? `GPS Smart Exit: ${verifiedGate.name} (${verifiedGate.gateId || 'EXIT'})` 
       : 'Customer GPS Smart Exit';
 
-    const durationHours = Math.max(0.5, Math.ceil(durationMs / (1000 * 60 * 60) * 10) / 10);
-    booking.actualHours = durationHours;
-    booking.overtimeFee = preCalculatedOvertime;
-    booking.finalAmount = (Number(booking.totalAmount) || 0) + preCalculatedOvertime;
+    booking.actualHours = exitCalc.durationHours;
+    booking.overtimeFee = exitCalc.overtimeFee;
+    booking.finalAmount = exitCalc.finalAmount;
 
-    if (preCalculatedOvertime === 0) {
+    if (!booking.paidAmount || booking.paidAmount <= 0) {
+      booking.paidAmount = exitCalc.finalAmount;
+    }
+    if (!(booking.paymentMethod === 'CASH' && booking.paymentStatus === 'paid')) {
       booking.paymentStatus = 'settled';
     }
     await booking.save({ session });
 
-    // Ensure digital receipt exists and is marked used and exitCleared
-    let existingReceipt = await Receipt.findOne({
-      bookingId: booking._id,
-      paymentStatus: { $in: ['paid', 'settled'] }
-    }).session(session);
-
     const verifiedByStr = verifiedGate?.name ? `GPS Smart Exit: ${verifiedGate.name}` : 'Customer GPS Smart Exit';
 
-    if (existingReceipt) {
-      existingReceipt.status = 'used';
-      existingReceipt.exitCleared = true;
-      existingReceipt.exitClearedAt = now;
-      existingReceipt.checkOutTime = now;
-      existingReceipt.actualHours = booking.actualHours;
-      existingReceipt.overtimeFee = booking.overtimeFee;
-      existingReceipt.totalPaid = booking.finalAmount;
-      existingReceipt.verifiedBy = verifiedByStr;
-      existingReceipt.verifiedAt = now;
-      await existingReceipt.save({ session });
-    } else {
-      // Auto-issue final completed receipt for direct GPS exit
-      const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
-      const randomHex = crypto.randomBytes(3).toString('hex').toUpperCase();
-      const receiptNumber = `REC-${dateStr}-${randomHex}`;
-      const verificationToken = crypto.randomBytes(24).toString('hex');
-
-      const { qrPayload, qrImage } = await generateReceiptQrCode({
-        receiptNumber,
-        verificationToken,
-        bookingCode: booking.bookingCode,
-        vehicleNumber: booking.vehicleNumber,
-        totalPaid: booking.finalAmount,
-        createdAt: now.toISOString()
-      });
-
-      existingReceipt = new Receipt({
-        receiptNumber,
-        bookingId: booking._id,
-        bookingCode: booking.bookingCode,
-        userId: booking.userId,
-        userName: booking.userName,
-        userPhone: booking.userPhone || '',
-        vehicleNumber: booking.vehicleNumber,
-        vehicleType: booking.vehicleType || 'car',
-        venueId: booking.venueId?._id || booking.venueId,
-        venueName: booking.venueId?.name || 'AI ParkSlot Venue',
-        venueAddress: booking.venueId?.address || '',
-        slotId: booking.slotId?._id || booking.slotId,
-        slotNumber: booking.slotNumber,
-        checkInTime: booking.checkInTime || checkIn,
-        checkOutTime: now,
-        reservedHours: Number(booking.estimatedHours) || 2,
-        actualHours: booking.actualHours,
-        ratePerHour: Number(booking.ratePerHour) || 40,
-        gracePeriodMinutes: graceMinutes,
-        advancePaid: Number(booking.totalAmount) || 0,
-        overtimeFee: booking.overtimeFee,
-        totalPaid: booking.finalAmount,
-        paymentStatus: 'settled',
-        paymentMethod: booking.paymentMethod || 'Prepaid',
-        transactionRef: booking.bookingCode,
-        verificationToken,
-        qrPayload,
-        qrImage,
-        status: 'used',
-        exitCleared: true,
-        exitClearedAt: now,
-        verifiedBy: verifiedByStr,
-        verifiedAt: now,
-        createdAt: now
-      });
-
-      await existingReceipt.save({ session });
-    }
+    const existingReceipt = await upsertDigitalReceiptForBooking({
+      booking,
+      calculation: exitCalc,
+      paymentMethod: booking.paymentMethod || 'Prepaid',
+      paymentStatus: booking.paymentStatus,
+      transactionRef: booking.paymentReference || booking.razorpayPaymentId || booking.bookingCode,
+      now,
+      exitCleared: true,
+      verifiedBy: verifiedByStr,
+      session
+    });
 
     // Release parking slot atomically (or mark reserved if an upcoming booking is scheduled within 30 min)
     let slot = await Slot.findById(booking.slotId?._id || booking.slotId).session(session);

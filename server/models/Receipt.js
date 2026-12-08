@@ -49,15 +49,16 @@ const receiptSchema = new mongoose.Schema({
   actualHours: { type: Number, required: true },
   ratePerHour: { type: Number, required: true },
   gracePeriodMinutes: { type: Number, default: 30 },
+  baseAmount: { type: Number, default: 0 },
   advancePaid: { type: Number, required: true },
   overtimeFee: { type: Number, default: 0 },
   totalPaid: { type: Number, required: true },
   paymentStatus: { 
     type: String, 
-    enum: ['paid', 'settled', 'pending', 'refunded'], 
+    enum: ['paid', 'settled', 'pending', 'failed', 'refunded'], 
     default: 'settled' 
   },
-  paymentMethod: { type: String, default: 'UPI' },
+  paymentMethod: { type: String, default: 'RAZORPAY' },
   transactionRef: { type: String, required: true },
   verificationToken: { 
     type: String, 

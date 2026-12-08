@@ -17,7 +17,7 @@ import { requireAuth, requireAdmin, requireStaff } from '../middleware/authMiddl
 const router = express.Router();
 
 /**
- * Pure calculation helper: computes live duration, grace period, and overtime fee without mutating DB
+ * Pure calculation helper: computes live duration, grace period, base fee, overtime fee, and net amount due
  */
 export const calculateExitCharges = (booking, atTime = new Date()) => {
   const checkIn = new Date(booking.checkInTime || booking.startTime);
@@ -44,9 +44,20 @@ export const calculateExitCharges = (booking, atTime = new Date()) => {
     isOvertime = true;
   }
 
-  const prepaidAmount = Number(booking.totalAmount) || 0;
-  const finalAmount = prepaidAmount + overtimeFee;
-  const pendingAmount = overtimeFee;
+  const baseAmount = Number(booking.totalAmount) || 0;
+  const finalAmount = baseAmount + overtimeFee;
+
+  let alreadyPaid = 0;
+  if (booking.paidAmount !== undefined && booking.paidAmount !== null && Number(booking.paidAmount) > 0) {
+    alreadyPaid = Number(booking.paidAmount);
+  } else if (booking.paymentStatus === 'paid' || booking.paymentStatus === 'settled') {
+    // Backward compatibility for historical/test fixtures created as paid without paidAmount
+    alreadyPaid = booking.paymentStatus === 'settled'
+      ? Math.max(baseAmount, Number(booking.finalAmount) || baseAmount)
+      : baseAmount;
+  }
+
+  const amountDue = Math.max(0, finalAmount - alreadyPaid);
 
   return {
     checkInTime: checkIn,
@@ -62,67 +73,526 @@ export const calculateExitCharges = (booking, atTime = new Date()) => {
     overtimeHours,
     overtimeFee,
     isOvertime,
-    prepaidAmount,
+    baseAmount,
+    prepaidAmount: alreadyPaid,
+    alreadyPaid,
     finalAmount,
-    pendingAmount
+    pendingAmount: amountDue,
+    amountDue
   };
 };
 
 /**
- * 1. Customer: Preview exit charges and duration for active booking
- * POST /api/receipts/preview-exit
- * CRITICAL FIX: Does NOT mutate booking and does NOT set checkOutTime
+ * Shared helper: Generate or update the single Digital Receipt for a booking (prevents duplicate receipts)
  */
-router.post('/preview-exit', requireAuth, async (req, res) => {
-  try {
-    const { bookingId } = req.body;
-    if (!bookingId) {
-      return res.status(400).json({ success: false, message: 'bookingId is required.' });
-    }
+export const upsertDigitalReceiptForBooking = async ({
+  booking,
+  calculation,
+  paymentMethod,
+  paymentStatus,
+  transactionRef,
+  now = new Date(),
+  exitCleared = false,
+  verifiedBy = '',
+  session = null
+}) => {
+  const queryOpts = session ? { session } : {};
+  let receipt = await Receipt.findOne({ bookingId: booking._id }, null, queryOpts);
 
-    const booking = await Booking.findById(bookingId).populate('venueId').populate('slotId');
-    if (!booking) {
-      return res.status(404).json({ success: false, message: 'Booking not found.' });
+  if (receipt) {
+    receipt.actualHours = calculation.durationHours;
+    receipt.baseAmount = calculation.baseAmount;
+    receipt.advancePaid = calculation.baseAmount;
+    receipt.overtimeFee = calculation.overtimeFee;
+    receipt.totalPaid = calculation.finalAmount;
+    receipt.paymentStatus = paymentStatus;
+    receipt.paymentMethod = paymentMethod;
+    if (transactionRef) receipt.transactionRef = transactionRef;
+    if (exitCleared) {
+      receipt.status = 'used';
+      receipt.exitCleared = true;
+      receipt.exitClearedAt = now;
+      receipt.checkOutTime = now;
+      if (verifiedBy) receipt.verifiedBy = verifiedBy;
+      receipt.verifiedAt = now;
     }
+    await receipt.save(queryOpts);
+    return receipt;
+  }
 
-    if (String(booking.userId) !== String(req.user._id) && req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, message: 'Access denied to this booking.' });
-    }
+  const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
+  const randomHex = crypto.randomBytes(3).toString('hex').toUpperCase();
+  const receiptNumber = `REC-${dateStr}-${randomHex}`;
+  const verificationToken = crypto.randomBytes(24).toString('hex');
 
-    // If an existing receipt is already paid/settled, return it
-    const existingReceipt = await Receipt.findOne({ bookingId: booking._id });
+  const { qrPayload, qrImage } = await generateReceiptQrCode({
+    receiptNumber,
+    verificationToken,
+    bookingCode: booking.bookingCode,
+    vehicleNumber: booking.vehicleNumber,
+    totalPaid: calculation.finalAmount,
+    createdAt: now.toISOString()
+  });
+
+  receipt = new Receipt({
+    receiptNumber,
+    bookingId: booking._id,
+    bookingCode: booking.bookingCode,
+    userId: booking.userId,
+    userName: booking.userName,
+    userPhone: booking.userPhone || '',
+    vehicleNumber: booking.vehicleNumber,
+    vehicleType: booking.vehicleType || 'car',
+    venueId: booking.venueId?._id || booking.venueId,
+    venueName: booking.venueId?.name || 'AI ParkSlot Venue',
+    venueAddress: booking.venueId?.address || '',
+    slotId: booking.slotId?._id || booking.slotId,
+    slotNumber: booking.slotNumber,
+    checkInTime: calculation.checkInTime,
+    checkOutTime: exitCleared ? now : null,
+    reservedHours: calculation.estimatedHours,
+    actualHours: calculation.durationHours,
+    ratePerHour: calculation.ratePerHour,
+    gracePeriodMinutes: calculation.gracePeriodMinutes,
+    baseAmount: calculation.baseAmount,
+    advancePaid: calculation.baseAmount,
+    overtimeFee: calculation.overtimeFee,
+    totalPaid: calculation.finalAmount,
+    paymentStatus,
+    paymentMethod,
+    transactionRef: transactionRef || booking.bookingCode,
+    verificationToken,
+    qrPayload,
+    qrImage,
+    status: exitCleared ? 'used' : 'valid',
+    exitCleared,
+    exitClearedAt: exitCleared ? now : null,
+    verifiedBy: exitCleared ? verifiedBy : '',
+    verifiedAt: exitCleared ? now : null,
+    createdAt: now
+  });
+
+  await receipt.save(queryOpts);
+  return receipt;
+};
+
+/**
+ * Shared handler: Preview exit charges for a booking without mutating booking or setting checkOutTime
+ */
+export const handleExitPreviewRequest = async (req, res, bookingId) => {
+  if (!bookingId) {
+    return res.status(400).json({ success: false, message: 'bookingId is required.' });
+  }
+
+  const booking = await Booking.findById(bookingId).populate('venueId').populate('slotId');
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found.' });
+  }
+
+  if (String(booking.userId) !== String(req.user._id) && req.user.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Access denied to this booking.' });
+  }
+
+  if (booking.status !== 'active' && booking.status !== 'completed') {
+    return res.status(400).json({
+      success: false,
+      message: `Cannot calculate exit for booking with status '${booking.status}'. Vehicle must be checked in.`
+    });
+  }
+
+  const calculation = calculateExitCharges(booking);
+  const existingReceipt = await Receipt.findOne({ bookingId: booking._id });
+
+  if (
+    calculation.amountDue <= 0 &&
+    (booking.paymentStatus === 'paid' || booking.paymentStatus === 'settled')
+  ) {
     if (existingReceipt && (existingReceipt.paymentStatus === 'settled' || existingReceipt.paymentStatus === 'paid')) {
       return res.json({
         success: true,
         alreadySettled: true,
         receipt: existingReceipt,
-        booking
+        booking,
+        calculation,
+        gatewayConfigured: isGatewayConfigured(),
+        razorpayKeyId: getRazorpayKeyId()
       });
     }
-
-    if (booking.status !== 'active' && booking.status !== 'completed') {
-      return res.status(400).json({
-        success: false,
-        message: `Cannot calculate exit for booking with status '${booking.status}'. Vehicle must be checked in.`
-      });
-    }
-
-    const calculation = calculateExitCharges(booking);
-
-    res.json({
+    return res.json({
       success: true,
-      booking: {
-        _id: booking._id,
-        bookingCode: booking.bookingCode,
-        vehicleNumber: booking.vehicleNumber,
-        slotNumber: booking.slotNumber,
-        venueName: booking.venueId?.name || 'AI ParkSlot Venue',
-        status: booking.status
-      },
+      alreadySettled: true,
+      booking,
       calculation,
       gatewayConfigured: isGatewayConfigured(),
       razorpayKeyId: getRazorpayKeyId()
     });
+  }
+
+  return res.json({
+    success: true,
+    alreadySettled: false,
+    cashPending: booking.paymentMethod === 'CASH' && booking.paymentStatus === 'pending',
+    booking: {
+      _id: booking._id,
+      bookingCode: booking.bookingCode,
+      vehicleNumber: booking.vehicleNumber,
+      vehicleType: booking.vehicleType,
+      slotNumber: booking.slotNumber,
+      venueName: booking.venueId?.name || 'AI ParkSlot Venue',
+      status: booking.status,
+      paymentStatus: booking.paymentStatus,
+      paymentMethod: booking.paymentMethod,
+      lastPaymentError: booking.lastPaymentError || ''
+    },
+    calculation,
+    gatewayConfigured: isGatewayConfigured(),
+    razorpayKeyId: getRazorpayKeyId()
+  });
+};
+
+/**
+ * Shared handler: Create Razorpay payment order for server-calculated amountDue
+ */
+export const handleCreatePaymentOrderRequest = async (req, res, bookingId) => {
+  if (!bookingId) {
+    return res.status(400).json({ success: false, message: 'bookingId is required.' });
+  }
+
+  const booking = await Booking.findById(bookingId);
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found.' });
+  }
+
+  if (String(booking.userId) !== String(req.user._id) && req.user.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Access denied to this booking.' });
+  }
+
+  if (booking.status !== 'active') {
+    return res.status(400).json({
+      success: false,
+      message: `Cannot initiate payment for booking with status '${booking.status}'.`
+    });
+  }
+
+  const calculation = calculateExitCharges(booking);
+
+  if (calculation.amountDue <= 0) {
+    return res.json({
+      success: true,
+      noPaymentNeeded: true,
+      message: 'No payment due. You may proceed to exit verification.'
+    });
+  }
+
+  if (!isGatewayConfigured()) {
+    return res.status(503).json({
+      success: false,
+      gatewayConfigured: false,
+      message: `Online payment gateway is not configured. Balance of ₹${calculation.amountDue} can be paid via Cash at Exit.`
+    });
+  }
+
+  const orderResult = await createPaymentOrder({
+    amount: calculation.amountDue,
+    bookingCode: booking.bookingCode,
+    notes: {
+      bookingId: String(booking._id),
+      slotNumber: booking.slotNumber,
+      vehicleNumber: booking.vehicleNumber
+    }
+  });
+
+  if (!orderResult.success) {
+    return res.status(500).json(orderResult);
+  }
+
+  booking.razorpayOrderId = orderResult.orderId;
+  booking.pendingOrderAmount = calculation.amountDue;
+  await booking.save();
+
+  return res.json({
+    success: true,
+    gatewayConfigured: true,
+    order: orderResult,
+    amountDue: calculation.amountDue,
+    overtimeFee: calculation.overtimeFee,
+    bookingCode: booking.bookingCode
+  });
+};
+
+/**
+ * Shared handler: Verify Razorpay payment signature & settle exit charges without premature checkout
+ */
+export const handleSettleExitRequest = async (req, res, bookingIdParam = null) => {
+  const {
+    bookingId: bodyBookingId,
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature
+  } = req.body;
+  const bookingId = bookingIdParam || bodyBookingId;
+
+  if (!bookingId) {
+    return res.status(400).json({ success: false, message: 'bookingId is required.' });
+  }
+
+  const booking = await Booking.findById(bookingId).populate('venueId').populate('slotId');
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found.' });
+  }
+
+  if (String(booking.userId) !== String(req.user._id) && req.user.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Access denied to this booking.' });
+  }
+
+  if (booking.status !== 'active' && booking.status !== 'completed') {
+    return res.status(400).json({
+      success: false,
+      message: `Cannot settle exit for booking with status '${booking.status}'.`
+    });
+  }
+
+  const now = new Date();
+  const calculation = calculateExitCharges(booking, now);
+
+  // Idempotency: if already fully paid/settled and existing receipt covers current dues
+  const existingReceipt = await Receipt.findOne({ bookingId: booking._id });
+  if (
+    calculation.amountDue <= 0 &&
+    existingReceipt &&
+    (existingReceipt.paymentStatus === 'settled' || existingReceipt.paymentStatus === 'paid')
+  ) {
+    return res.json({
+      success: true,
+      message: 'Digital Receipt already issued for this booking.',
+      receipt: existingReceipt,
+      booking,
+      calculation
+    });
+  }
+
+  let paymentMethod = booking.paymentMethod === 'CASH' ? 'CASH' : 'Prepaid';
+  let verifiedTxnRef = booking.paymentReference || booking.bookingCode;
+
+  if (calculation.amountDue > 0) {
+    if (!isGatewayConfigured()) {
+      booking.overtimeFee = calculation.overtimeFee;
+      booking.finalAmount = calculation.finalAmount;
+      if (booking.paymentStatus === 'paid') booking.paymentStatus = 'pending';
+      await booking.save();
+
+      return res.status(503).json({
+        success: false,
+        gatewayConfigured: false,
+        message: `Payment gateway is not configured. Balance of ₹${calculation.amountDue} must be paid via Cash at Exit and confirmed by staff.`
+      });
+    }
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      booking.overtimeFee = calculation.overtimeFee;
+      booking.finalAmount = calculation.finalAmount;
+      if (booking.paymentStatus === 'paid') booking.paymentStatus = 'pending';
+      await booking.save();
+
+      return res.status(400).json({
+        success: false,
+        message: 'Payment verification failed: razorpay_order_id, razorpay_payment_id, and razorpay_signature are required for online settlement.'
+      });
+    }
+
+    // Prevent cross-booking payment reuse
+    const duplicateBookingPayment = await Booking.findOne({
+      _id: { $ne: booking._id },
+      razorpayPaymentId: razorpay_payment_id
+    });
+    const duplicateReceiptPayment = await Receipt.findOne({
+      bookingId: { $ne: booking._id },
+      transactionRef: razorpay_payment_id
+    });
+    if (duplicateBookingPayment || duplicateReceiptPayment) {
+      return res.status(409).json({
+        success: false,
+        message: 'Security error: This payment ID has already been used for another booking.'
+      });
+    }
+
+    // Ensure order belongs to this booking if an order was created
+    if (booking.razorpayOrderId && booking.razorpayOrderId !== razorpay_order_id) {
+      return res.status(400).json({
+        success: false,
+        message: 'Payment verification failed: Razorpay order ID does not match this booking.'
+      });
+    }
+
+    const isSignatureValid = verifyPaymentSignature({
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature
+    });
+
+    if (!isSignatureValid) {
+      booking.overtimeFee = calculation.overtimeFee;
+      booking.finalAmount = calculation.finalAmount;
+      if (booking.paymentStatus === 'paid') {
+        booking.paymentStatus = 'pending';
+      } else if (booking.paymentStatus === 'unpaid') {
+        booking.paymentStatus = 'failed';
+      }
+      booking.lastPaymentError = 'Invalid Razorpay gateway signature.';
+      await booking.save();
+
+      return res.status(400).json({
+        success: false,
+        message: 'Payment verification failed: Invalid Razorpay gateway signature. Payment has NOT been verified.'
+      });
+    }
+
+    if (booking.pendingOrderAmount && booking.pendingOrderAmount < calculation.amountDue) {
+      return res.status(400).json({
+        success: false,
+        message: `Order amount mismatch: current dues are ₹${calculation.amountDue}. Please initiate a fresh payment order.`
+      });
+    }
+
+    paymentMethod = 'RAZORPAY';
+    verifiedTxnRef = razorpay_payment_id;
+    booking.razorpayOrderId = razorpay_order_id;
+    booking.razorpayPaymentId = razorpay_payment_id;
+    booking.paymentReference = razorpay_payment_id;
+    booking.paymentConfirmedAt = now;
+    booking.lastPaymentError = '';
+  }
+
+  booking.actualHours = calculation.durationHours;
+  booking.overtimeFee = calculation.overtimeFee;
+  booking.finalAmount = calculation.finalAmount;
+  booking.paidAmount = calculation.finalAmount;
+  booking.paymentStatus = 'settled';
+  booking.paymentMethod = paymentMethod;
+  await booking.save();
+
+  const receipt = await upsertDigitalReceiptForBooking({
+    booking,
+    calculation,
+    paymentMethod,
+    paymentStatus: 'settled',
+    transactionRef: verifiedTxnRef,
+    now,
+    exitCleared: booking.status === 'completed',
+    verifiedBy: booking.status === 'completed' ? (booking.checkedOutBy || 'Gate Exit') : ''
+  });
+
+  return res.status(201).json({
+    success: true,
+    message: 'Payment verified and Digital Receipt generated successfully!',
+    receipt,
+    booking,
+    calculation
+  });
+};
+
+/**
+ * Shared handler: Customer selects Offline Cash Payment -> PENDING until Admin/Attendant confirms
+ */
+export const handleRequestCashPayment = async (req, res, bookingIdParam = null) => {
+  const bookingId = bookingIdParam || req.body?.bookingId;
+  if (!bookingId) {
+    return res.status(400).json({ success: false, message: 'bookingId is required.' });
+  }
+
+  const booking = await Booking.findById(bookingId).populate('venueId').populate('slotId');
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found.' });
+  }
+
+  if (String(booking.userId) !== String(req.user._id) && req.user.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Access denied to this booking.' });
+  }
+
+  if (booking.status !== 'active') {
+    return res.status(400).json({
+      success: false,
+      message: `Cash payment can only be requested for active parked bookings (status: '${booking.status}').`
+    });
+  }
+
+  const now = new Date();
+  const calculation = calculateExitCharges(booking, now);
+
+  if (calculation.amountDue <= 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'This booking is already paid in full.'
+    });
+  }
+
+  booking.paymentMethod = 'CASH';
+  booking.paymentStatus = 'pending';
+  booking.actualHours = calculation.durationHours;
+  booking.overtimeFee = calculation.overtimeFee;
+  booking.finalAmount = calculation.finalAmount;
+  booking.cashRequestedAt = now;
+  booking.lastPaymentError = '';
+  await booking.save();
+
+  return res.json({
+    success: true,
+    message: `Cash payment of ₹${calculation.amountDue} recorded as PENDING. Please pay at the counter/exit booth for Admin confirmation before exiting.`,
+    paymentMethod: 'CASH',
+    paymentStatus: 'pending',
+    amountDue: calculation.amountDue,
+    booking,
+    calculation
+  });
+};
+
+/**
+ * Shared handler: Record failed online payment attempt safely without settling or completing exit
+ */
+export const handleRecordPaymentFailed = async (req, res, bookingIdParam = null) => {
+  const bookingId = bookingIdParam || req.body?.bookingId;
+  const reason = req.body?.reason || 'Online payment failed or was declined.';
+  if (!bookingId) {
+    return res.status(400).json({ success: false, message: 'bookingId is required.' });
+  }
+
+  const booking = await Booking.findById(bookingId);
+  if (!booking) {
+    return res.status(404).json({ success: false, message: 'Booking not found.' });
+  }
+
+  if (String(booking.userId) !== String(req.user._id) && req.user.role !== 'admin') {
+    return res.status(403).json({ success: false, message: 'Access denied to this booking.' });
+  }
+
+  const calc = calculateExitCharges(booking);
+  if (calc.amountDue <= 0 && (booking.paymentStatus === 'paid' || booking.paymentStatus === 'settled')) {
+    return res.json({
+      success: true,
+      message: 'Booking is already paid.',
+      paymentStatus: booking.paymentStatus
+    });
+  }
+
+  booking.paymentStatus = 'failed';
+  booking.lastPaymentError = String(reason).slice(0, 300);
+  await booking.save();
+
+  return res.json({
+    success: true,
+    message: 'Payment failure recorded. Exit remains blocked until payment is confirmed. You may retry payment.',
+    paymentStatus: 'failed',
+    booking
+  });
+};
+
+/**
+ * 1. Customer: Preview exit charges and duration for active booking
+ * POST /api/receipts/preview-exit
+ */
+router.post('/preview-exit', requireAuth, async (req, res) => {
+  try {
+    return await handleExitPreviewRequest(req, res, req.body?.bookingId);
   } catch (error) {
     console.error('Exit preview error:', error);
     res.status(500).json({ success: false, message: error.message });
@@ -130,72 +600,12 @@ router.post('/preview-exit', requireAuth, async (req, res) => {
 });
 
 /**
- * 2. Initiate Payment: Create gateway order for pending overtime
+ * 2. Initiate Payment: Create gateway order for unpaid exit balance
  * POST /api/receipts/create-payment-order
  */
 router.post('/create-payment-order', requireAuth, async (req, res) => {
   try {
-    const { bookingId } = req.body;
-    if (!bookingId) {
-      return res.status(400).json({ success: false, message: 'bookingId is required.' });
-    }
-
-    const booking = await Booking.findById(bookingId);
-    if (!booking) {
-      return res.status(404).json({ success: false, message: 'Booking not found.' });
-    }
-
-    if (String(booking.userId) !== String(req.user._id) && req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, message: 'Access denied to this booking.' });
-    }
-
-    if (booking.status !== 'active') {
-      return res.status(400).json({
-        success: false,
-        message: `Cannot initiate payment for booking with status '${booking.status}'.`
-      });
-    }
-
-    // Recalculate overtime fee server-side
-    const calculation = calculateExitCharges(booking);
-
-    if (calculation.overtimeFee === 0) {
-      return res.json({
-        success: true,
-        noPaymentNeeded: true,
-        message: 'No overtime fees due. You may directly generate your digital exit pass.'
-      });
-    }
-
-    if (!isGatewayConfigured()) {
-      return res.status(503).json({
-        success: false,
-        gatewayConfigured: false,
-        message: `Online payment gateway is not configured. Overtime balance of ₹${calculation.overtimeFee} must be settled through parking staff/manager.`
-      });
-    }
-
-    const orderResult = await createPaymentOrder({
-      amount: calculation.overtimeFee,
-      bookingCode: booking.bookingCode,
-      notes: {
-        bookingId: String(booking._id),
-        slotNumber: booking.slotNumber,
-        vehicleNumber: booking.vehicleNumber
-      }
-    });
-
-    if (!orderResult.success) {
-      return res.status(500).json(orderResult);
-    }
-
-    res.json({
-      success: true,
-      gatewayConfigured: true,
-      order: orderResult,
-      overtimeFee: calculation.overtimeFee,
-      bookingCode: booking.bookingCode
-    });
+    return await handleCreatePaymentOrderRequest(req, res, req.body?.bookingId);
   } catch (error) {
     console.error('Create payment order error:', error);
     res.status(500).json({ success: false, message: error.message });
@@ -205,182 +615,38 @@ router.post('/create-payment-order', requireAuth, async (req, res) => {
 /**
  * 3. Verify Payment & Generate Digital Receipt
  * POST /api/receipts/settle-exit
- * CRITICAL FIX:
- * - Never accepts client-supplied transactionRef or paymentStatus as proof
- * - If overtimeFee > 0, requires cryptographically verified Razorpay signature
- * - Does NOT set checkOutTime during payment (stays null until physical departure)
- * - Booking status remains 'active' until physical departure confirmation
  */
 router.post('/settle-exit', requireAuth, async (req, res) => {
   try {
-    const { 
-      bookingId, 
-      razorpay_order_id, 
-      razorpay_payment_id, 
-      razorpay_signature 
-    } = req.body;
-
-    if (!bookingId) {
-      return res.status(400).json({ success: false, message: 'bookingId is required.' });
-    }
-
-    const booking = await Booking.findById(bookingId).populate('venueId').populate('slotId');
-    if (!booking) {
-      return res.status(404).json({ success: false, message: 'Booking not found.' });
-    }
-
-    if (String(booking.userId) !== String(req.user._id) && req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, message: 'Access denied to this booking.' });
-    }
-
-    // Idempotency: return existing paid receipt if already settled
-    const existingReceipt = await Receipt.findOne({ bookingId: booking._id });
-    if (existingReceipt && (existingReceipt.paymentStatus === 'settled' || existingReceipt.paymentStatus === 'paid')) {
-      return res.json({
-        success: true,
-        message: 'Digital Receipt already issued for this booking.',
-        receipt: existingReceipt
-      });
-    }
-
-    if (booking.status !== 'active' && booking.status !== 'completed') {
-      return res.status(400).json({
-        success: false,
-        message: `Cannot settle exit for booking with status '${booking.status}'.`
-      });
-    }
-
-    const now = new Date();
-    const calculation = calculateExitCharges(booking, now);
-
-    let paymentMethod = 'Prepaid';
-    let verifiedTxnRef = booking.bookingCode;
-
-    // OVERTIME PAYMENT VERIFICATION
-    if (calculation.overtimeFee > 0) {
-      // Require real gateway payment verification - NEVER accept unverified claims
-      if (!isGatewayConfigured()) {
-        // Retain dues accurately without faking settlement
-        booking.overtimeFee = calculation.overtimeFee;
-        booking.finalAmount = calculation.finalAmount;
-        booking.paymentStatus = 'pending';
-        await booking.save();
-
-        return res.status(503).json({
-          success: false,
-          gatewayConfigured: false,
-          message: `Payment gateway is not configured. Overtime balance of ₹${calculation.overtimeFee} is pending and must be settled with staff.`
-        });
-      }
-
-      if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-        // Retain dues
-        booking.overtimeFee = calculation.overtimeFee;
-        booking.finalAmount = calculation.finalAmount;
-        booking.paymentStatus = 'pending';
-        await booking.save();
-
-        return res.status(400).json({
-          success: false,
-          message: 'Payment verification failed: razorpay_order_id, razorpay_payment_id, and razorpay_signature are required for overtime settlement.'
-        });
-      }
-
-      const isSignatureValid = verifyPaymentSignature({
-        razorpay_order_id,
-        razorpay_payment_id,
-        razorpay_signature
-      });
-
-      if (!isSignatureValid) {
-        // Retain dues
-        booking.overtimeFee = calculation.overtimeFee;
-        booking.finalAmount = calculation.finalAmount;
-        booking.paymentStatus = 'pending';
-        await booking.save();
-
-        return res.status(400).json({
-          success: false,
-          message: 'Payment verification failed: Invalid Razorpay gateway signature. Payment has NOT been verified.'
-        });
-      }
-
-      paymentMethod = 'Razorpay';
-      verifiedTxnRef = razorpay_payment_id;
-    }
-
-    // Generate unique receipt number
-    const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
-    const randomHex = crypto.randomBytes(3).toString('hex').toUpperCase();
-    const receiptNumber = `REC-${dateStr}-${randomHex}`;
-    const verificationToken = crypto.randomBytes(24).toString('hex');
-
-    const { qrPayload, qrImage } = await generateReceiptQrCode({
-      receiptNumber,
-      verificationToken,
-      bookingCode: booking.bookingCode,
-      vehicleNumber: booking.vehicleNumber,
-      totalPaid: calculation.finalAmount,
-      createdAt: now.toISOString()
-    });
-
-    // Create Receipt
-    // CRITICAL FIX: checkOutTime remains null until confirmed physical departure!
-    const receipt = new Receipt({
-      receiptNumber,
-      bookingId: booking._id,
-      bookingCode: booking.bookingCode,
-      userId: booking.userId,
-      userName: booking.userName,
-      userPhone: booking.userPhone || '',
-      vehicleNumber: booking.vehicleNumber,
-      vehicleType: booking.vehicleType || 'car',
-      venueId: booking.venueId?._id || booking.venueId,
-      venueName: booking.venueId?.name || 'AI ParkSlot Venue',
-      venueAddress: booking.venueId?.address || '',
-      slotId: booking.slotId?._id || booking.slotId,
-      slotNumber: booking.slotNumber,
-      checkInTime: calculation.checkInTime,
-      checkOutTime: null, // Keep unset until physical departure
-      reservedHours: calculation.estimatedHours,
-      actualHours: calculation.durationHours,
-      ratePerHour: calculation.ratePerHour,
-      gracePeriodMinutes: calculation.gracePeriodMinutes,
-      advancePaid: calculation.prepaidAmount,
-      overtimeFee: calculation.overtimeFee,
-      totalPaid: calculation.finalAmount,
-      paymentStatus: 'settled',
-      paymentMethod,
-      transactionRef: verifiedTxnRef,
-      verificationToken,
-      qrPayload,
-      qrImage,
-      status: 'valid',
-      exitCleared: false,
-      createdAt: now
-    });
-
-    await receipt.save();
-
-    // Update Booking
-    // CRITICAL FIX: keep booking.checkOutTime null and status 'active' until physical departure!
-    booking.actualHours = calculation.durationHours;
-    booking.overtimeFee = calculation.overtimeFee;
-    booking.finalAmount = calculation.finalAmount;
-    booking.paymentStatus = 'settled';
-    booking.paymentMethod = paymentMethod;
-    // checkOutTime stays null
-    // status stays active (unless booking was already completed)
-    await booking.save();
-
-    res.status(201).json({
-      success: true,
-      message: 'Payment verified and Digital Receipt generated successfully!',
-      receipt,
-      calculation
-    });
+    return await handleSettleExitRequest(req, res, null);
   } catch (error) {
     console.error('Exit settlement error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
+ * 3b. Customer selects Cash at Exit (PENDING until Admin confirms)
+ * POST /api/receipts/request-cash
+ */
+router.post('/request-cash', requireAuth, async (req, res) => {
+  try {
+    return await handleRequestCashPayment(req, res, null);
+  } catch (error) {
+    console.error('Cash payment request error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
+ * 3c. Record failed Razorpay attempt cleanly
+ * POST /api/receipts/payment-failed
+ */
+router.post('/payment-failed', requireAuth, async (req, res) => {
+  try {
+    return await handleRecordPaymentFailed(req, res, null);
+  } catch (error) {
+    console.error('Record payment failure error:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 });
@@ -670,7 +936,7 @@ router.get('/admin/summary', requireStaff, async (req, res) => {
     const totalAdvance = advanceAgg[0]?.totalAdvance || 0;
 
     const overtimeAgg = await Booking.aggregate([
-      { $match: { paymentStatus: 'settled', overtimeFee: { $gt: 0 } } },
+      { $match: { paymentStatus: { $in: ['paid', 'settled'] }, overtimeFee: { $gt: 0 } } },
       { $group: { _id: null, totalOvertime: { $sum: '$overtimeFee' } } }
     ]);
     const totalOvertime = overtimeAgg[0]?.totalOvertime || 0;
@@ -682,7 +948,7 @@ router.get('/admin/summary', requireStaff, async (req, res) => {
 
     for (const b of activeBookings) {
       const calc = calculateExitCharges(b, now);
-      if (calc.overtimeFee > 0) {
+      if (calc.overtimeFee > 0 && calc.amountDue > 0) {
         totalPendingOvertime += calc.overtimeFee;
         pendingCount += 1;
       }

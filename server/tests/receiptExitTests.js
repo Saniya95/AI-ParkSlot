@@ -590,6 +590,391 @@ async function runReceiptExitTests() {
     assert(adminSummaryData.stats.totalPendingOvertime > 0, 'Admin summary tracks outstanding pending overtime balances');
     assert(adminSummaryData.recentReceipts.length >= 1, 'Admin summary includes live recent receipts log');
 
+    // =========================================================================
+    // SECTION 10: PAY-AT-EXIT WORKFLOW (BOOK UNPAID -> GPS ENTRY -> RAZORPAY / CASH -> EXIT)
+    // =========================================================================
+    console.log('\n--- SECTION 10: Pay-at-Exit Workflow (Booking Without Payment, Online Retry, Cash & Admin Confirm) ---');
+
+    // Provision Entry Gate and Slots for Pay-at-Exit E2E tests
+    const entryGateSecret = await bcrypt.hash('GateEntrySecret123!', 10);
+    const entryGate = await Gate.create({
+      gateId: 'TEST-GATE-ENTRY-PAYEXIT',
+      venueId: testVenue._id,
+      name: 'Test PayAtExit Entry Gate',
+      type: 'entry',
+      credentialHash: entryGateSecret,
+      latitude: 23.2332,
+      longitude: 77.4334,
+      radiusMeters: 100,
+      isActive: true
+    });
+    cleanupList.gates.push(entryGate._id);
+
+    const payExitSlot1 = await Slot.create({
+      venueId: testVenue._id,
+      slotNumber: 'P-01',
+      floor: 'Ground',
+      section: 'Zone PayExit',
+      type: 'car',
+      status: 'vacant'
+    });
+    cleanupList.slots.push(payExitSlot1._id);
+
+    const payExitSlot2 = await Slot.create({
+      venueId: testVenue._id,
+      slotNumber: 'P-02',
+      floor: 'Ground',
+      section: 'Zone PayExit',
+      type: 'car',
+      status: 'vacant'
+    });
+    cleanupList.slots.push(payExitSlot2._id);
+
+    // 1 & 2. Create booking WITHOUT payment via POST /api/bookings (attempting client-supplied totalAmount is ignored)
+    const createBookRes = await fetch(`${BASE_URL}/bookings`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        venueId: testVenue._id,
+        slotId: payExitSlot1._id,
+        vehicleNumber: 'MP-04-PAY-01',
+        vehicleType: 'car',
+        startTime: new Date().toISOString(),
+        estimatedHours: 2,
+        totalAmount: 1 // tampered low amount must be ignored by server
+      })
+    });
+    const createBookData = await createBookRes.json();
+    const payExitBooking = createBookData.booking;
+    if (payExitBooking?._id) cleanupList.bookings.push(payExitBooking._id);
+
+    assert(createBookRes.status === 201 && createBookData.success, 'New booking created without collecting upfront payment (HTTP 201)');
+    assert(payExitBooking.paymentStatus === 'unpaid' && payExitBooking.paidAmount === 0, 'New booking starts with paymentStatus "unpaid" and paidAmount 0');
+    assert(payExitBooking.totalAmount === 100, 'Server calculates base amount (2h * ₹50 = ₹100) ignoring tampered client amount');
+    assert(Boolean(payExitBooking.bookingCode && payExitBooking.entryQrImage && payExitBooking.exitQrImage), 'Booking QR passes generated correctly without payment');
+
+    // 3. Customer enters using GPS Smart Entry
+    const gpsEntryRes = await fetch(`${BASE_URL}/gate/customer-gps-entry`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        bookingId: payExitBooking._id,
+        latitude: entryGate.latitude,
+        longitude: entryGate.longitude,
+        accuracy: 10
+      })
+    });
+    const gpsEntryData = await gpsEntryRes.json();
+    assert(gpsEntryRes.status === 200 && gpsEntryData.success && gpsEntryData.booking.status === 'active', 'Customer enters using GPS Smart Entry');
+
+    // 4. Customer clicks GPS Smart Exit before paying -> blocked with HTTP 402
+    const unpaidDirectGpsExitRes = await fetch(`${BASE_URL}/gate/customer-gps-exit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        bookingId: payExitBooking._id,
+        latitude: exitGate.latitude,
+        longitude: exitGate.longitude,
+        accuracy: 10
+      })
+    });
+    const unpaidDirectGpsExitData = await unpaidDirectGpsExitRes.json();
+    assert(unpaidDirectGpsExitRes.status === 402 && unpaidDirectGpsExitData.paymentRequired === true && unpaidDirectGpsExitData.amountDue === 100, 'GPS Smart Exit blocked with HTTP 402 for unpaid booking (₹100 due)');
+
+    // 5. Final bill preview calculated accurately (no overtime within 2h window)
+    const payExitPreviewRes = await fetch(`${BASE_URL}/bookings/${payExitBooking._id}/exit-preview`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    const payExitPreviewData = await payExitPreviewRes.json();
+    assert(
+      payExitPreviewRes.status === 200 &&
+      payExitPreviewData.calculation.baseAmount === 100 &&
+      payExitPreviewData.calculation.overtimeFee === 0 &&
+      payExitPreviewData.calculation.amountDue === 100,
+      'Final bill preview calculates ₹100 base + ₹0 overtime = ₹100 payable'
+    );
+
+    // 7 & 8. Online payment failure does NOT complete exit, and customer can retry
+    const failPayRes = await fetch(`${BASE_URL}/bookings/${payExitBooking._id}/payment-failed`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({ reason: 'Card declined by issuer' })
+    });
+    const failPayData = await failPayRes.json();
+    assert(failPayRes.status === 200 && failPayData.paymentStatus === 'failed', 'Online payment failure marks status "failed"');
+
+    const bookingAfterFailure = await Booking.findById(payExitBooking._id);
+    assert(bookingAfterFailure.status === 'active' && bookingAfterFailure.checkOutTime === null, 'Failed online payment does NOT complete exit');
+
+    // Retry: create order & verify Razorpay signature
+    const retryOrderRes = await fetch(`${BASE_URL}/bookings/${payExitBooking._id}/create-payment-order`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      }
+    });
+    const retryOrderData = await retryOrderRes.json();
+    assert(retryOrderRes.status === 200 && retryOrderData.order?.amount === 100 && retryOrderData.order?.orderId, 'Customer retries after failure: order created for ₹100');
+
+    const pay2Id = `pay_retry_${Date.now()}`;
+    const pay2Sig = generateTestSignature(retryOrderData.order.orderId, pay2Id, keySecret);
+
+    const retrySettleRes = await fetch(`${BASE_URL}/bookings/${payExitBooking._id}/settle-exit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        razorpay_order_id: retryOrderData.order.orderId,
+        razorpay_payment_id: pay2Id,
+        razorpay_signature: pay2Sig
+      })
+    });
+    const retrySettleData = await retrySettleRes.json();
+    if (retrySettleData.receipt?._id) cleanupList.receipts.push(retrySettleData.receipt._id);
+    assert(
+      retrySettleRes.status === 201 &&
+      retrySettleData.success &&
+      retrySettleData.booking.paymentStatus === 'settled' &&
+      retrySettleData.booking.paymentMethod === 'RAZORPAY',
+      'Online Razorpay retry payment verified and settled (status "settled", method "RAZORPAY")'
+    );
+
+    // 13. Failed GPS exit AFTER successful payment preserves payment and allows retry without re-charging
+    const farGpsAfterPayRes = await fetch(`${BASE_URL}/gate/customer-gps-exit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        bookingId: payExitBooking._id,
+        latitude: 12.9716, // outside 100m geofence
+        longitude: 77.5946,
+        accuracy: 10
+      })
+    });
+    assert(farGpsAfterPayRes.status === 403, 'GPS exit outside geofence rejected cleanly with HTTP 403 even after payment');
+
+    const previewAfterFailedGpsRes = await fetch(`${BASE_URL}/bookings/${payExitBooking._id}/exit-preview`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    const previewAfterFailedGpsData = await previewAfterFailedGpsRes.json();
+    assert(
+      previewAfterFailedGpsData.alreadySettled === true &&
+      previewAfterFailedGpsData.calculation.amountDue === 0,
+      'Successful payment preserved after failed GPS exit (amountDue remains ₹0 — no duplicate charge)'
+    );
+
+    // Retry GPS exit at valid exit gate -> succeeds!
+    const retryGpsExitRes = await fetch(`${BASE_URL}/gate/customer-gps-exit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        bookingId: payExitBooking._id,
+        latitude: exitGate.latitude,
+        longitude: exitGate.longitude,
+        accuracy: 10
+      })
+    });
+    const retryGpsExitData = await retryGpsExitRes.json();
+    assert(retryGpsExitRes.status === 200 && retryGpsExitData.success && retryGpsExitData.booking.status === 'completed', 'Retry GPS exit succeeds after confirmed payment without re-charging');
+
+    // 12. Digital receipt is visible and contains complete payment & exit fields
+    const getReceiptRes = await fetch(`${BASE_URL}/bookings/${payExitBooking._id}/receipt`, {
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    const getReceiptData = await getReceiptRes.json();
+    const rec = getReceiptData.receipt;
+    assert(
+      getReceiptRes.status === 200 &&
+      rec &&
+      rec.bookingCode === payExitBooking.bookingCode &&
+      rec.paymentMethod === 'RAZORPAY' &&
+      rec.transactionRef === pay2Id &&
+      rec.baseAmount === 100 &&
+      rec.totalPaid === 100 &&
+      rec.checkOutTime !== null &&
+      rec.exitCleared === true,
+      'Digital receipt generated, persisted, and visible with complete Razorpay & exit details'
+    );
+
+    // Verify slot released to vacant
+    const slot1After = await Slot.findById(payExitSlot1._id);
+    assert(slot1After.status === 'vacant', 'Slot 1 released back to vacant after completed exit');
+
+    // --- CASH PAYMENT & ADMIN CONFIRMATION WORKFLOW ---
+    const cashBookRes = await fetch(`${BASE_URL}/bookings`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        venueId: testVenue._id,
+        slotId: payExitSlot2._id,
+        vehicleNumber: 'MP-04-CASH-02',
+        vehicleType: 'car',
+        startTime: new Date().toISOString(),
+        estimatedHours: 2
+      })
+    });
+    const cashBookData = await cashBookRes.json();
+    const cashBooking = cashBookData.booking;
+    if (cashBooking?._id) cleanupList.bookings.push(cashBooking._id);
+
+    // Check in cashBooking via GPS entry
+    await fetch(`${BASE_URL}/gate/customer-gps-entry`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        bookingId: cashBooking._id,
+        latitude: entryGate.latitude,
+        longitude: entryGate.longitude,
+        accuracy: 10
+      })
+    });
+
+    // Simulate overtime on cashBooking (parked for 3.5 hrs on 2h reservation -> ₹100 base + ₹100 OT = ₹200)
+    const oldCheckIn = new Date(Date.now() - 3.5 * 3600 * 1000);
+    await Booking.findByIdAndUpdate(cashBooking._id, { checkInTime: oldCheckIn, startTime: oldCheckIn });
+
+    // Cross-booking Razorpay payment reuse test: attempt to reuse pay2Id on cashBooking
+    const reuseRes = await fetch(`${BASE_URL}/bookings/${cashBooking._id}/settle-exit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        razorpay_order_id: retryOrderData.order.orderId,
+        razorpay_payment_id: pay2Id,
+        razorpay_signature: pay2Sig
+      })
+    });
+    assert(reuseRes.status === 409, 'Security: Reusing a verified Razorpay payment from another booking is rejected (HTTP 409)');
+
+    // 9. Customer selects Cash payment -> PENDING until admin confirms
+    const reqCashRes = await fetch(`${BASE_URL}/bookings/${cashBooking._id}/request-cash-payment`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    const reqCashData = await reqCashRes.json();
+    assert(
+      reqCashRes.status === 200 &&
+      reqCashData.paymentMethod === 'CASH' &&
+      reqCashData.paymentStatus === 'pending' &&
+      reqCashData.amountDue === 200,
+      'Cash selection sets method CASH, status "pending", and calculates ₹200 due (₹100 base + ₹100 overtime)'
+    );
+
+    // Pending cash cannot exit via GPS
+    const cashPendingExitRes = await fetch(`${BASE_URL}/gate/customer-gps-exit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        bookingId: cashBooking._id,
+        latitude: exitGate.latitude,
+        longitude: exitGate.longitude,
+        accuracy: 10
+      })
+    });
+    assert(cashPendingExitRes.status === 402, 'Pending cash payment cannot complete GPS exit (HTTP 402)');
+
+    // Customer CANNOT independently confirm cash
+    const customerConfirmAttempt = await fetch(`${BASE_URL}/admin/bookings/${cashBooking._id}/confirm-cash`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    assert(customerConfirmAttempt.status === 403, 'Security: Regular customer cannot confirm own cash payment (HTTP 403)');
+
+    // Admin views pending cash list
+    const pendingListRes = await fetch(`${BASE_URL}/admin/pending-cash`, {
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+    const pendingListData = await pendingListRes.json();
+    assert(
+      pendingListRes.status === 200 &&
+      pendingListData.pendingCashBookings.some(b => String(b._id) === String(cashBooking._id) && b.amountDue === 200),
+      'Admin dashboard API lists pending cash booking with accurate amountDue (₹200)'
+    );
+
+    // 10. Admin confirms cash received
+    const adminConfirmCashRes = await fetch(`${BASE_URL}/admin/bookings/${cashBooking._id}/confirm-cash`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+    const adminConfirmCashData = await adminConfirmCashRes.json();
+    if (adminConfirmCashData.receipt?._id) cleanupList.receipts.push(adminConfirmCashData.receipt._id);
+
+    assert(
+      adminConfirmCashRes.status === 200 &&
+      adminConfirmCashData.booking.paymentStatus === 'paid' &&
+      adminConfirmCashData.booking.paymentMethod === 'CASH' &&
+      adminConfirmCashData.booking.paidAmount === 200 &&
+      Boolean(adminConfirmCashData.booking.cashConfirmedBy && adminConfirmCashData.booking.paymentConfirmedAt),
+      'Admin confirms cash: paymentStatus updated to "paid", confirmation time & admin identity recorded'
+    );
+
+    // Repeated cash confirmation prevented
+    const repeatConfirmCashRes = await fetch(`${BASE_URL}/admin/bookings/${cashBooking._id}/confirm-cash`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+    assert(repeatConfirmCashRes.status === 409, 'Security: Repeated confirmation of already-paid cash booking rejected (HTTP 409)');
+
+    // 11. Now GPS Smart Exit succeeds after Admin cash confirmation!
+    const cashConfirmedExitRes = await fetch(`${BASE_URL}/gate/customer-gps-exit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        bookingId: cashBooking._id,
+        latitude: exitGate.latitude,
+        longitude: exitGate.longitude,
+        accuracy: 10
+      })
+    });
+    const cashConfirmedExitData = await cashConfirmedExitRes.json();
+    assert(
+      cashConfirmedExitRes.status === 200 &&
+      cashConfirmedExitData.booking.status === 'completed' &&
+      cashConfirmedExitData.booking.paymentStatus === 'paid' &&
+      cashConfirmedExitData.receipt.paymentMethod === 'CASH' &&
+      cashConfirmedExitData.receipt.exitCleared === true,
+      'GPS exit completes after Admin cash confirmation, issuing cleared CASH Digital Receipt'
+    );
+
+    const slot2After = await Slot.findById(payExitSlot2._id);
+    assert(slot2After.status === 'vacant', 'Slot 2 released to vacant after cash-confirmed exit');
+
   } catch (error) {
     console.error('❌ Test suite runtime error:', error);
     process.exitCode = 1;

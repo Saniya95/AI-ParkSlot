@@ -71,6 +71,8 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
   const [exitModalBooking, setExitModalBooking] = useState(null);
   const [exitCalculation, setExitCalculation] = useState(null);
   const [exitLoading, setExitLoading] = useState(false);
+  const [pendingGpsExitBooking, setPendingGpsExitBooking] = useState(null);
+  const [gpsExitReceipt, setGpsExitReceipt] = useState(null);
   const [viewingReceipt, setViewingReceipt] = useState(null);
   const [receiptLoading, setReceiptLoading] = useState(false);
 
@@ -111,7 +113,7 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
     };
   }, [stopCamera]);
 
-  const handleOpenGpsModal = async (booking, action) => {
+  const openGpsModalDirectly = async (booking, action) => {
     stopCamera();
     setActiveGpsModalBooking(booking);
     setGpsActionType(action);
@@ -125,6 +127,7 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
     setGpsErrorDetails(null);
     setGpsSuccess('');
     setGpsDetails(null);
+    setGpsExitReceipt(null);
     setScannedGateInfo(null);
     setCameraError('');
 
@@ -154,6 +157,50 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
     }
   };
 
+  const handleOpenGpsModal = async (booking, action) => {
+    if (action === 'entry') {
+      return openGpsModalDirectly(booking, 'entry');
+    }
+
+    // For GPS Smart Exit: ALWAYS calculate final bill & require confirmed payment before exit
+    setExitLoading(true);
+    try {
+      const res = await fetch(`/api/bookings/${booking._id}/exit-preview`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
+        }
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        alert(data.message || 'Failed to calculate exit charges.');
+        return;
+      }
+
+      const due = data.calculation?.amountDue ?? 0;
+      if (data.alreadySettled || due <= 0) {
+        // Payment already confirmed -> proceed straight to GPS Exit verification
+        setPendingGpsExitBooking(null);
+        await openGpsModalDirectly(booking, 'exit');
+      } else {
+        // Show Exit Payment Modal first, then automatically proceed to GPS Exit after payment confirmation
+        setPendingGpsExitBooking(booking);
+        setExitModalBooking(booking);
+        setExitCalculation({
+          ...data.calculation,
+          cashPending: data.cashPending,
+          gatewayConfigured: data.gatewayConfigured,
+          razorpayKeyId: data.razorpayKeyId
+        });
+      }
+    } catch (err) {
+      alert(err.message || 'Error connecting to exit billing service.');
+    } finally {
+      setExitLoading(false);
+    }
+  };
+
   const handleCloseGpsModal = () => {
     stopCamera();
     setActiveGpsModalBooking(null);
@@ -164,15 +211,21 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
     setGpsError('');
     setGpsErrorDetails(null);
     setGpsSuccess('');
+    setGpsExitReceipt(null);
     setScannedGateInfo(null);
     setCameraError('');
   };
 
   // Exit Parking calculation & settlement handlers
-  const handleInitiateExit = async (booking) => {
+  const handleInitiateExit = async (booking, fromGpsExit = false) => {
     setExitLoading(true);
     setExitModalBooking(booking);
     setExitCalculation(null);
+    if (fromGpsExit) {
+      setPendingGpsExitBooking(booking);
+    } else {
+      setPendingGpsExitBooking(null);
+    }
     try {
       const res = await fetch(`/api/bookings/${booking._id}/exit-preview`, {
         method: 'POST',
@@ -182,14 +235,21 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
         }
       });
       const data = await res.json();
-      if (data.alreadySettled && data.receipt) {
+      const due = data.calculation?.amountDue ?? 0;
+      if ((data.alreadySettled || (data.success && due <= 0)) && data.receipt) {
         setExitModalBooking(null);
-        setViewingReceipt(data.receipt);
+        if (fromGpsExit) {
+          setPendingGpsExitBooking(null);
+          await openGpsModalDirectly(booking, 'exit');
+        } else {
+          setViewingReceipt(data.receipt);
+        }
         return;
       }
       if (data.success && data.calculation) {
         setExitCalculation({
           ...data.calculation,
+          cashPending: data.cashPending,
           gatewayConfigured: data.gatewayConfigured,
           razorpayKeyId: data.razorpayKeyId
         });
@@ -205,27 +265,71 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
     }
   };
 
-  const handleConfirmExitSettlement = async (settlementPayload) => {
-    try {
-      const res = await fetch(`/api/bookings/${settlementPayload.bookingId}/settle-exit`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
-        },
-        body: JSON.stringify(settlementPayload)
-      });
-      const data = await res.json();
-      if (data.success && data.receipt) {
-        setExitModalBooking(null);
-        setExitCalculation(null);
-        setViewingReceipt(data.receipt);
-        if (onRefresh) onRefresh();
-      } else {
-        alert(data.message || 'Exit settlement failed.');
+  const handleRefreshExitPreview = async (booking) => {
+    const res = await fetch(`/api/bookings/${booking._id}/exit-preview`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
       }
-    } catch (err) {
-      alert(err.message || 'Error processing exit payment.');
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.message || 'Failed to check payment confirmation status.');
+    }
+
+    const due = data.calculation?.amountDue ?? 0;
+    if (data.alreadySettled || due <= 0) {
+      if (onRefresh) onRefresh();
+      const targetBooking = data.booking || booking;
+      const shouldOpenGps = Boolean(pendingGpsExitBooking);
+      setExitModalBooking(null);
+      setExitCalculation(null);
+      setPendingGpsExitBooking(null);
+
+      if (shouldOpenGps) {
+        await openGpsModalDirectly(targetBooking, 'exit');
+      } else if (data.receipt) {
+        setViewingReceipt(data.receipt);
+      }
+      return;
+    }
+
+    setExitCalculation({
+      ...data.calculation,
+      cashPending: data.cashPending,
+      gatewayConfigured: data.gatewayConfigured,
+      razorpayKeyId: data.razorpayKeyId
+    });
+    if (onRefresh) onRefresh();
+  };
+
+  const handleConfirmExitSettlement = async (settlementPayload) => {
+    const res = await fetch(`/api/bookings/${settlementPayload.bookingId}/settle-exit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {})
+      },
+      body: JSON.stringify(settlementPayload)
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.message || 'Exit settlement failed.');
+    }
+
+    if (onRefresh) onRefresh();
+
+    const shouldContinueToGps = Boolean(pendingGpsExitBooking);
+    const gpsTarget = data.booking || pendingGpsExitBooking;
+    setExitModalBooking(null);
+    setExitCalculation(null);
+    setPendingGpsExitBooking(null);
+
+    if (shouldContinueToGps && gpsTarget) {
+      await openGpsModalDirectly(gpsTarget, 'exit');
+    } else if (data.receipt) {
+      setViewingReceipt(data.receipt);
     }
   };
 
@@ -338,8 +442,13 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
           if (res.ok && data.success) {
             setGpsSuccess(data.message);
             setGpsDetails(data.verification);
+            if (data.receipt) setGpsExitReceipt(data.receipt);
             setGpsStatusText('');
             if (onRefresh) onRefresh();
+          } else if (res.status === 402) {
+            const targetBooking = activeGpsModalBooking;
+            handleCloseGpsModal();
+            handleInitiateExit(targetBooking, true);
           } else {
             setGpsError(data.message || `Gate authorization failed (HTTP ${res.status}).`);
             setGpsErrorDetails(data.details || null);
@@ -430,8 +539,13 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
           if (res.ok && data.success) {
             setGpsSuccess(data.message);
             setGpsDetails(data.verification);
+            if (data.receipt) setGpsExitReceipt(data.receipt);
             setGpsStatusText('');
             if (onRefresh) onRefresh();
+          } else if (res.status === 402) {
+            const targetBooking = activeGpsModalBooking;
+            handleCloseGpsModal();
+            handleInitiateExit(targetBooking, true);
           } else {
             setGpsError(data.message || `Gate authorization failed (HTTP ${res.status}).`);
             setGpsErrorDetails(data.details || null);
@@ -721,12 +835,40 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
                 </div>
 
                 <div style={{ textAlign: 'right' }}>
-                  <div style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--color-vacant)' }}>
-                    ₹{b.finalAmount || b.totalAmount}
-                  </div>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-dim)' }}>
-                    Paid via {b.paymentMethod || 'UPI'}
-                  </span>
+                  {(() => {
+                    const isPaid = b.paymentStatus === 'paid' || b.paymentStatus === 'settled';
+                    const isPendingCash = b.paymentStatus === 'pending' && b.paymentMethod === 'CASH';
+                    const isFailedPay = b.paymentStatus === 'failed';
+
+                    return (
+                      <>
+                        <div style={{
+                          fontSize: '1.1rem',
+                          fontWeight: 800,
+                          color: isPaid ? 'var(--color-vacant)' : isFailedPay ? '#ef4444' : '#f59e0b'
+                        }}>
+                          {isPaid ? '' : 'Est. '}₹{b.finalAmount || b.totalAmount}
+                        </div>
+                        <span style={{
+                          fontSize: '0.75rem',
+                          color: isPaid ? 'var(--text-dim)' : isFailedPay ? '#ef4444' : '#f59e0b',
+                          fontWeight: isPaid ? 400 : 600
+                        }}>
+                          {isCancelled
+                            ? (b.paymentStatus === 'refunded' ? 'Cancelled & Refunded' : 'Cancelled')
+                            : isPaid
+                              ? `Paid via ${b.paymentMethod || 'RAZORPAY'}`
+                              : isPendingCash
+                                ? 'Cash Pending Staff Confirmation'
+                                : isFailedPay
+                                  ? 'Payment Failed – Retry at Exit'
+                                  : isBooked
+                                    ? 'Unpaid – Reserved'
+                                    : 'Payment Due at Exit'}
+                        </span>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -949,7 +1091,9 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
                     className="btn btn-secondary btn-sm"
                     style={{ color: '#ef4444', borderColor: 'rgba(239, 68, 68, 0.3)' }}
                   >
-                    Cancel Booking & Refund
+                    {(b.paidAmount > 0 || b.paymentStatus === 'paid' || b.paymentStatus === 'settled')
+                      ? 'Cancel Booking & Refund'
+                      : 'Cancel Reservation'}
                   </button>
                 </div>
               )}
@@ -1032,6 +1176,20 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
                   <div style={{ background: 'var(--bg-secondary)', padding: '0.65rem', borderRadius: 'var(--radius-sm)', fontSize: '0.78rem', color: 'var(--text-dim)', marginBottom: '1.25rem' }}>
                     📍 Geofence verified: You were <strong>{gpsDetails.distanceMeters}m</strong> from the {gpsDetails.gateName || 'barrier'} (allowed: within {gpsDetails.allowedRadiusMeters}m).
                   </div>
+                )}
+                {gpsExitReceipt && (
+                  <button
+                    onClick={() => {
+                      const rec = gpsExitReceipt;
+                      handleCloseGpsModal();
+                      setViewingReceipt(rec);
+                    }}
+                    className="btn btn-secondary"
+                    style={{ width: '100%', marginBottom: '0.65rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.45rem' }}
+                  >
+                    <FileText size={16} />
+                    <span>View Digital Receipt</span>
+                  </button>
                 )}
                 <button onClick={handleCloseGpsModal} className="btn btn-primary" style={{ width: '100%' }}>
                   Done
@@ -1504,10 +1662,16 @@ export default function MyBookings({ bookings, onSimulateScan, onRefresh, onCanc
           calculation={exitCalculation}
           loading={exitLoading}
           authToken={authToken}
+          afterPaymentLabel={pendingGpsExitBooking ? 'Proceed to GPS Smart Exit' : 'Generate Digital Exit Receipt'}
           onConfirmSettlement={handleConfirmExitSettlement}
+          onCashRequested={() => {
+            if (onRefresh) onRefresh();
+          }}
+          onRefreshPreview={handleRefreshExitPreview}
           onClose={() => {
             setExitModalBooking(null);
             setExitCalculation(null);
+            setPendingGpsExitBooking(null);
           }}
         />
       )}

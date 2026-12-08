@@ -22,6 +22,10 @@ const venueSchema = new mongoose.Schema({
   hasValet: { type: Boolean, default: false },
   description: { type: String, default: '' },
   imageUrl: { type: String, default: '' },
+  coordinates: {
+    lat: { type: Number },
+    lng: { type: Number }
+  },
   isActive: { type: Boolean, default: true },
   createdAt: { type: Date, default: Date.now }
 });

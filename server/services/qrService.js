@@ -44,3 +44,29 @@ export const generateQrCodes = async (bookingData) => {
     exitQrImage
   };
 };
+
+export const generateReceiptQrCode = async (receiptData) => {
+  const qrPayload = JSON.stringify({
+    type: 'APS_RECEIPT_V1',
+    receiptNumber: receiptData.receiptNumber,
+    token: receiptData.verificationToken,
+    bookingCode: receiptData.bookingCode,
+    vehicleNumber: receiptData.vehicleNumber,
+    totalPaid: receiptData.totalPaid,
+    issuedAt: receiptData.createdAt || new Date().toISOString()
+  });
+
+  const qrImage = await QRCode.toDataURL(qrPayload, {
+    errorCorrectionLevel: 'H',
+    margin: 1,
+    color: {
+      dark: '#0284c7',
+      light: '#ffffff'
+    }
+  });
+
+  return {
+    qrPayload,
+    qrImage
+  };
+};

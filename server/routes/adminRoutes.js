@@ -4,6 +4,8 @@ import Slot from '../models/Slot.js';
 import Booking from '../models/Booking.js';
 import User from '../models/User.js';
 import Gate from '../models/Gate.js';
+import Receipt from '../models/Receipt.js';
+import { calculateExitCharges } from './receiptRoutes.js';
 import bcrypt from 'bcryptjs';
 import { randomBytes } from 'crypto';
 import { requireAdmin } from '../middleware/authMiddleware.js';
@@ -28,12 +30,26 @@ router.get('/stats', async (req, res) => {
     const upcomingBookings = await Booking.countDocuments({ status: 'booked' });
     const completedBookings = await Booking.countDocuments({ status: 'completed' });
 
-    // Calculate total revenue
+    // Calculate total revenue, advance payments, and overtime collections
     const revenueAggregation = await Booking.aggregate([
       { $match: { paymentStatus: { $in: ['paid', 'settled'] } } },
       { $group: { _id: null, totalRevenue: { $sum: '$finalAmount' } } }
     ]);
     const totalRevenue = revenueAggregation[0]?.totalRevenue || 0;
+
+    const advanceAggregation = await Booking.aggregate([
+      { $match: { paymentStatus: { $in: ['paid', 'settled'] } } },
+      { $group: { _id: null, totalAdvance: { $sum: '$totalAmount' } } }
+    ]);
+    const totalAdvance = advanceAggregation[0]?.totalAdvance || 0;
+
+    const overtimeAggregation = await Booking.aggregate([
+      { $match: { paymentStatus: 'settled', overtimeFee: { $gt: 0 } } },
+      { $group: { _id: null, totalOvertime: { $sum: '$overtimeFee' } } }
+    ]);
+    const totalOvertime = overtimeAggregation[0]?.totalOvertime || 0;
+
+    const totalCompletedReceipts = await Receipt.countDocuments();
 
     // Active vehicles currently inside parking with live calculated timer & bill
     const activeVehicles = await Booking.find({ status: 'active' })
@@ -41,16 +57,27 @@ router.get('/stats', async (req, res) => {
       .populate('slotId', 'slotNumber floor section');
 
     const now = new Date();
+    let totalPendingOvertime = 0;
+    let pendingCount = 0;
+
     const enrichedActive = activeVehicles.map(b => {
       const checkIn = new Date(b.checkInTime || b.startTime);
       const minutesParked = Math.max(1, Math.round((now.getTime() - checkIn.getTime()) / 60000));
       const hoursDecimal = Math.max(0.5, Math.ceil(minutesParked / 6) / 10);
       const liveEstimatedCost = Math.round(hoursDecimal * (b.ratePerHour || 40));
 
+      const calc = calculateExitCharges(b, now);
+      if (calc.overtimeFee > 0) {
+        totalPendingOvertime += calc.overtimeFee;
+        pendingCount += 1;
+      }
+
       return {
         ...b.toObject(),
         minutesParked,
-        liveEstimatedCost
+        liveEstimatedCost,
+        pendingOvertimeFee: calc.overtimeFee,
+        isOvertime: calc.isOvertime
       };
     });
 
@@ -68,7 +95,12 @@ router.get('/stats', async (req, res) => {
         activeBookings,
         upcomingBookings,
         completedBookings,
-        totalRevenue
+        totalRevenue,
+        totalAdvancePayments: totalAdvance,
+        totalOvertimeCollections: totalOvertime,
+        totalPendingPayments: totalPendingOvertime,
+        pendingVehiclesCount: pendingCount,
+        totalCompletedReceipts
       },
       activeVehicles: enrichedActive
     });

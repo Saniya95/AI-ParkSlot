@@ -7,7 +7,12 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node tests/chatbotTests.js"
+    "test": "node tests/chatbotTests.js",
+    "test:gps": "node tests/gpsGateTests.js",
+    "test:gps:local": "node tests/runGpsLocal.mjs",
+    "test:receipt": "node tests/receiptExitTests.js",
+    "test:receipt:local": "node tests/runReceiptLocal.mjs",
+    "demo:gps:local": "node scripts/runLocalBrowserDemo.mjs"
   },
   "dependencies": {
     "@google/generative-ai": "^0.24.1",

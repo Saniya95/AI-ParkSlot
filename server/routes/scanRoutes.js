@@ -2,6 +2,7 @@ import express from 'express';
 import Booking from '../models/Booking.js';
 import Slot from '../models/Slot.js';
 import Venue from '../models/Venue.js';
+import Receipt from '../models/Receipt.js';
 import { requireAdmin } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
@@ -154,26 +155,63 @@ router.post('/exit', async (req, res) => {
     }
 
     const now = new Date();
-    booking.status = 'completed';
-    booking.checkOutTime = now;
-    booking.checkedOutBy = req.body.operator || 'Exit Gate Automated Scanner';
-
-    // Calculate actual hours & payment according to time occupied
     const checkIn = new Date(booking.checkInTime || booking.startTime);
     const durationMs = Math.max(0, now.getTime() - checkIn.getTime());
     const durationHours = Math.max(0.5, Math.ceil(durationMs / (1000 * 60 * 60) * 10) / 10);
     booking.actualHours = durationHours;
 
-    // Overtime calculation if actual occupied time exceeds booked estimated hours
+    // Overtime calculation respecting grace period
+    const durationMinutes = Math.max(1, Math.round(durationMs / 60000));
+    const estimatedMinutes = (Number(booking.estimatedHours) || 2) * 60;
+    const graceMinutes = booking.gracePeriodMinutes !== undefined ? Number(booking.gracePeriodMinutes) : 30;
+    const allowedMinutes = estimatedMinutes + graceMinutes;
+
     let overtimeFee = 0;
-    if (durationHours > booking.estimatedHours) {
-      const extraHours = Math.ceil(durationHours - booking.estimatedHours);
+    if (durationMinutes > allowedMinutes) {
+      const extraMinutes = durationMinutes - estimatedMinutes;
+      const extraHours = Math.ceil(extraMinutes / 60);
       overtimeFee = extraHours * (booking.ratePerHour || 40);
     }
     booking.overtimeFee = overtimeFee;
-    booking.finalAmount = booking.totalAmount + overtimeFee;
-    booking.paymentStatus = 'settled';
+    booking.finalAmount = (Number(booking.totalAmount) || 0) + overtimeFee;
+
+    // CRITICAL SECURITY FIX: Never mark unpaid overtime as settled!
+    if (overtimeFee > 0 && booking.paymentStatus !== 'settled') {
+      booking.paymentStatus = 'pending';
+      await booking.save();
+
+      return res.status(402).json({
+        success: false,
+        message: `EXIT BLOCKED: Unpaid overtime balance of ₹${overtimeFee} must be settled before barrier exit clearance.`,
+        overtimeFee,
+        finalAmount: booking.finalAmount,
+        paymentStatus: 'pending'
+      });
+    }
+
+    if (overtimeFee === 0) {
+      booking.paymentStatus = 'settled';
+    }
+
+    booking.status = 'completed';
+    booking.checkOutTime = now;
+    booking.checkedOutBy = req.body.operator || 'Exit Gate Automated Scanner';
     await booking.save();
+
+    // Mark any existing PAID digital receipt as used
+    await Receipt.updateMany(
+      { bookingId: booking._id, status: 'valid', paymentStatus: { $in: ['paid', 'settled'] } },
+      {
+        $set: {
+          status: 'used',
+          exitCleared: true,
+          exitClearedAt: now,
+          checkOutTime: now,
+          verifiedBy: req.body.operator || 'Exit Gate Automated Scanner',
+          verifiedAt: now
+        }
+      }
+    );
 
     // Check Slot & Check if there is an upcoming booking on this slot
     const slot = await Slot.findById(booking.slotId._id || booking.slotId);

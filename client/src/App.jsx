@@ -364,6 +364,7 @@ export default function App() {
           <MyBookings
             bookings={bookings}
             currentUser={currentUser}
+            authToken={authToken}
             onSimulateScan={handleSimulateScan}
             onRefresh={loadBookings}
             onCancelBooking={handleCancelBooking}

@@ -9,6 +9,8 @@ import bookingRoutes from './routes/bookingRoutes.js';
 import scanRoutes from './routes/scanRoutes.js';
 import aiRoutes from './routes/aiRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
+import gateRoutes from './routes/gateRoutes.js';
+import receiptRoutes from './routes/receiptRoutes.js';
 import { seedDatabase } from './seed/seedData.js';
 
 import path from 'path';
@@ -18,7 +20,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = process.env.PORT || 5000;
+const isGpsTestMode = process.env.GPS_GATE_TEST_MODE === 'true';
+const PORT = isGpsTestMode ? (process.env.GPS_TEST_PORT || 5001) : (process.env.PORT || 5000);
+const DEDICATED_TEST_DB = 'aiparkingslot_test';
 
 // Middleware
 app.use(cors());
@@ -42,13 +46,24 @@ app.get(['/', '/api'], (req, res) => {
       slots: '/api/slots',
       bookings: '/api/bookings',
       ai: '/api/ai',
-      admin: '/api/admin'
+      admin: '/api/admin',
+      gate: '/api/gate'
     }
   });
 });
 
 app.get('/api/health', (req, res) => {
   const isConnected = mongoose.connection.readyState === 1;
+  const host = isConnected ? (mongoose.connection.host || '') : '';
+  const dbName = isConnected ? (mongoose.connection.name || '') : '';
+  const mongoUri = process.env.MONGO_URI || '';
+  const isLocalHost = host === '127.0.0.1' || host === 'localhost' || mongoUri.includes('127.0.0.1') || mongoUri.includes('localhost');
+  const isAtlas = mongoUri.includes('mongodb.net') || mongoUri.startsWith('mongodb+srv://') || host.includes('mongodb.net');
+  const isDemoEnv = Boolean(
+    (process.env.DEMO_GPS_SIMULATOR_ENABLED === 'true' || process.env.GPS_GATE_TEST_MODE === 'true' || isLocalHost || dbName.includes('test')) &&
+    !isAtlas
+  );
+
   res.json({
     status: isConnected ? 'ONLINE' : 'DATABASE_OFFLINE',
     project: 'AI ParkSlot - AI-Integrated Parking Slot Booking Platform',
@@ -56,7 +71,8 @@ app.get('/api/health', (req, res) => {
     mongoConnected: isConnected,
     database: isConnected ? mongoose.connection.name : 'aiparkingslot',
     host: isConnected ? mongoose.connection.host : null,
-    dbError: isConnected ? null : dbConnectionError
+    dbError: isConnected ? null : dbConnectionError,
+    demoMode: isDemoEnv
   });
 });
 
@@ -82,6 +98,8 @@ app.use('/api/bookings', bookingRoutes);
 app.use('/api/scan', scanRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/gate', gateRoutes);
+app.use('/api/receipts', receiptRoutes);
 
 // Process safety handlers
 process.on('uncaughtException', (err) => {
@@ -95,6 +113,50 @@ process.on('unhandledRejection', (reason) => {
 const connectDB = async () => {
   if (mongoose.connection.readyState === 1 || mongoose.connection.readyState === 2) return true;
 
+  // 1. ISOLATED GPS TEST SERVER MODE
+  if (isGpsTestMode) {
+    const testMongoUri = process.env.TEST_MONGO_URI;
+    const appMongoUri = process.env.MONGO_URI;
+
+    if (!testMongoUri || !testMongoUri.trim()) {
+      console.error('❌ [TEST_SERVER_ERROR] GPS_GATE_TEST_MODE=true requires TEST_MONGO_URI.');
+      console.error('❌ Startup aborted to prevent fallback to application database.');
+      process.exit(1);
+    }
+
+    if (appMongoUri && testMongoUri.trim() === appMongoUri.trim() && !testMongoUri.includes('aiparkslot_test') && !testMongoUri.includes('aiparkingslot_test')) {
+      console.error('❌ [TEST_SERVER_ERROR] TEST_MONGO_URI cannot resolve directly to the primary MONGO_URI.');
+      console.error(`❌ Test server requires an isolated database dedicated to test mode.`);
+      process.exit(1);
+    }
+
+    const targetTestDb = testMongoUri.includes('aiparkslot_test') ? 'aiparkslot_test' : 'aiparkingslot_test';
+
+    try {
+      console.log(`🔒 [GPS_TEST_MODE] Connecting exclusively to test database "${targetTestDb}"...`);
+      await mongoose.connect(testMongoUri, {
+        dbName: targetTestDb,
+        serverSelectionTimeoutMS: 5000
+      });
+
+      const connectedDbName = mongoose.connection.name;
+      if (!connectedDbName || (connectedDbName !== 'aiparkingslot_test' && connectedDbName !== 'aiparkslot_test')) {
+        console.error(`❌ [TEST_SERVER_ERROR] Connected to "${connectedDbName}", but expected isolated test database. Aborting.`);
+        await mongoose.disconnect();
+        process.exit(1);
+      }
+
+      console.log(`✅ [GPS_TEST_MODE] Connected securely to isolated database (${mongoose.connection.host}/${connectedDbName})!`);
+      dbConnectionError = null;
+      return true;
+    } catch (err) {
+      dbConnectionError = err.message;
+      console.error(`❌ [TEST_SERVER_ERROR] Failed to connect to test database: ${err.message}`);
+      process.exit(1);
+    }
+  }
+
+  // 2. NORMAL APPLICATION STARTUP (Unchanged)
   const mongoUri = process.env.MONGO_URI;
 
   if (mongoUri && process.env.USE_IN_MEMORY_DB !== 'true') {
@@ -184,17 +246,22 @@ const connectDB = async () => {
 // Initial DB connection attempt
 await connectDB();
 
-// Periodic background DB reconnection retry every 15 seconds if disconnected
+// Periodic background DB reconnection retry every 15 seconds if disconnected (normal mode only)
 setInterval(async () => {
-  if (mongoose.connection.readyState !== 1 && process.env.USE_IN_MEMORY_DB !== 'true') {
+  if (!isGpsTestMode && mongoose.connection.readyState !== 1 && process.env.USE_IN_MEMORY_DB !== 'true') {
     await connectDB();
   }
 }, 15000);
 
 // Start Express Server
 app.listen(PORT, () => {
-  console.log(`🚀 AI ParkSlot API Server running on port ${PORT}`);
-  console.log(`📡 Base API endpoint: http://localhost:${PORT}/api`);
+  if (isGpsTestMode) {
+    console.log(`🧪 [GPS_TEST_MODE] AI ParkSlot Isolated Test Server active on port ${PORT}`);
+    console.log(`📡 [GPS_TEST_MODE] Test API endpoint: http://localhost:${PORT}/api`);
+  } else {
+    console.log(`🚀 AI ParkSlot API Server running on port ${PORT}`);
+    console.log(`📡 Base API endpoint: http://localhost:${PORT}/api`);
+  }
 });
 
 // Background Reservation Auto-Expiry & Slot Release Worker (Every 30 seconds)

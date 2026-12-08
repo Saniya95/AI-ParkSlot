@@ -5,6 +5,7 @@ import User from '../models/User.js';
 import Venue from '../models/Venue.js';
 import Slot from '../models/Slot.js';
 import Booking from '../models/Booking.js';
+import Gate from '../models/Gate.js';
 import { generateQrCodes } from '../services/qrService.js';
 
 dotenv.config();
@@ -14,12 +15,46 @@ const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/aiparkslot
 export const seedDatabase = async () => {
   try {
     const dbName = mongoose.connection.name || 'default';
+    const host = mongoose.connection.host || '';
+    const isLocalDemoEnvironment = (
+      host === '127.0.0.1' ||
+      host === 'localhost' ||
+      dbName.includes('test') ||
+      process.env.USE_IN_MEMORY_DB === 'true' ||
+      (process.env.MONGO_URI && (process.env.MONGO_URI.includes('127.0.0.1') || process.env.MONGO_URI.includes('localhost')))
+    ) && !(process.env.MONGO_URI && (process.env.MONGO_URI.includes('mongodb.net') || process.env.MONGO_URI.startsWith('mongodb+srv://')));
+
     console.log(`🌱 Checking seed status in database '${dbName}'...`);
 
-    // If venues already exist, skip seeding to preserve existing database records
+    // If venues already exist, verify gate presence or update demo fixtures if in local test/demo mode
     const venueCount = await Venue.countDocuments();
     if (venueCount > 0) {
       console.log(`ℹ️ Database '${dbName}' already contains ${venueCount} venues. Preserving all existing records.`);
+
+      // CONTROLLED POSITIVE GPS TEST GUARD:
+      // For LOCAL IN-MEMORY DEMO ONLY, if DEMO_HOSPITAL_TEST_GPS=true, update the District Super-Specialty Hospital entry gate
+      // strictly in local/in-memory environments, never in production Atlas.
+      if (process.env.DEMO_HOSPITAL_TEST_GPS === 'true' && isLocalDemoEnvironment) {
+        const testLat = Number(process.env.TEST_GPS_LAT) || 23.524900278301548;
+        const testLng = Number(process.env.TEST_GPS_LNG) || 77.80306221110085;
+        const hospVenue = await Venue.findOne({ name: /District Super-Specialty Hospital/i });
+        if (hospVenue) {
+          const updatedGate = await Gate.findOneAndUpdate(
+            { venueId: hospVenue._id, type: 'entry' },
+            {
+              $set: {
+                latitude: testLat,
+                longitude: testLng,
+                name: `${hospVenue.name} - Main Entrance Gate [DEMO TEST COORDS]`
+              }
+            },
+            { new: true }
+          );
+          if (updatedGate) {
+            console.log(`📍 [TEST-ONLY LOCAL DEMO] Updated Hospital entry gate ${updatedGate.gateId} to test GPS coordinates (${testLat}, ${testLng}) for positive geofence validation.`);
+          }
+        }
+      }
       return;
     }
 
@@ -56,13 +91,14 @@ export const seedDatabase = async () => {
       });
     }
 
-    // 2. Create Venues
+    // 2. Create Venues with real GPS Coordinates (Vidisha, MP)
     const venuesData = [
       {
         name: 'District Super-Specialty Hospital',
         category: 'hospital',
         address: 'Station Road, Near Civil Lines, Vidisha',
         city: 'Vidisha',
+        coordinates: { lat: 23.5284, lng: 77.8152 },
         totalSlots: 16,
         ratesPerHour: { car: 30, bike: 15, ev: 45, handicap: 20 },
         peakHours: ['09:00 - 13:00', '16:00 - 19:00'],
@@ -77,6 +113,7 @@ export const seedDatabase = async () => {
         category: 'mall',
         address: 'Bhopal Bypass Highway, Commercial Zone',
         city: 'Vidisha',
+        coordinates: { lat: 23.5186, lng: 77.8015 },
         totalSlots: 20,
         ratesPerHour: { car: 50, bike: 20, ev: 70, handicap: 35 },
         peakHours: ['13:00 - 16:00', '18:00 - 22:00'],
@@ -91,6 +128,7 @@ export const seedDatabase = async () => {
         category: 'campus',
         address: 'Samrat Ashok Technological Institute Campus',
         city: 'Vidisha',
+        coordinates: { lat: 23.5250, lng: 77.8080 },
         totalSlots: 16,
         ratesPerHour: { car: 20, bike: 10, ev: 30, handicap: 10 },
         peakHours: ['08:30 - 11:00', '13:00 - 14:00'],
@@ -105,6 +143,7 @@ export const seedDatabase = async () => {
         category: 'commercial',
         address: 'Sector 5, IT Corridor',
         city: 'Vidisha',
+        coordinates: { lat: 23.5312, lng: 77.8220 },
         totalSlots: 16,
         ratesPerHour: { car: 40, bike: 20, ev: 60, handicap: 25 },
         peakHours: ['09:00 - 11:00', '17:00 - 20:00'],
@@ -292,6 +331,61 @@ export const seedDatabase = async () => {
         resSlot.activeVehicleNumber = 'MP 04 CB 4521';
         await resSlot.save();
       }
+    }
+
+    // 4. Create default Entry & Exit Gates for each seeded venue
+    const defaultGateSecret = 'gate_terminal_secret_2026';
+    const defaultCredentialHash = await bcrypt.hash(defaultGateSecret, 10);
+    const gateDocs = [];
+
+    for (const v of venues) {
+      let vLat = v.coordinates?.lat || 23.5250;
+      let vLng = v.coordinates?.lng || 77.8080;
+      let gateName = `${v.name} - Main Entrance Gate`;
+
+      // CONTROLLED POSITIVE GPS TEST GUARD:
+      // For LOCAL IN-MEMORY DEMO ONLY, if DEMO_HOSPITAL_TEST_GPS=true, configure the District Super-Specialty Hospital entry gate
+      // strictly in local/in-memory environments, never in production Atlas.
+      if (v.category === 'hospital' && process.env.DEMO_HOSPITAL_TEST_GPS === 'true' && isLocalDemoEnvironment) {
+        const testLat = Number(process.env.TEST_GPS_LAT) || 23.524900278301548;
+        const testLng = Number(process.env.TEST_GPS_LNG) || 77.80306221110085;
+        vLat = testLat;
+        vLng = testLng;
+        gateName = `${v.name} - Main Entrance Gate [DEMO TEST COORDS]`;
+        console.log(`📍 [TEST-ONLY LOCAL DEMO] Configured Hospital entry gate to test GPS coordinates (${testLat}, ${testLng}) for positive geofence validation.`);
+      }
+
+      const code = v.category.substring(0, 3).toUpperCase();
+
+      gateDocs.push(
+        {
+          gateId: `GATE-${code}-ENTRY`,
+          venueId: v._id,
+          name: gateName,
+          type: 'entry',
+          latitude: vLat,
+          longitude: vLng,
+          radiusMeters: 100,
+          credentialHash: defaultCredentialHash,
+          isActive: true
+        },
+        {
+          gateId: `GATE-${code}-EXIT`,
+          venueId: v._id,
+          name: `${v.name} - Main Exit Barrier`,
+          type: 'exit',
+          latitude: vLat,
+          longitude: vLng,
+          radiusMeters: 100,
+          credentialHash: defaultCredentialHash,
+          isActive: true
+        }
+      );
+    }
+
+    if (gateDocs.length > 0) {
+      await Gate.insertMany(gateDocs);
+      console.log(`Created ${gateDocs.length} default gate terminals for seeded venues.`);
     }
 
     console.log('🎉 Seed database completed successfully!');

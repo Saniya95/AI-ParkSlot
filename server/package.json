@@ -23,6 +23,7 @@
     "jsonwebtoken": "^9.0.2",
     "mongodb-memory-server": "^11.3.0",
     "mongoose": "^8.13.0",
-    "qrcode": "^1.5.4"
+    "qrcode": "^1.5.4",
+    "razorpay": "^2.9.8"
   }
 }

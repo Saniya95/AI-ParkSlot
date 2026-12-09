@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import Razorpay from 'razorpay';
 
 /**
  * Check whether Razorpay payment gateway credentials are configured
@@ -13,103 +14,120 @@ export const getRazorpayKeyId = () => {
   return process.env.RAZORPAY_KEY_ID || '';
 };
 
+const getRazorpayClient = () => {
+  const keyId = process.env.RAZORPAY_KEY_ID?.trim();
+  const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+  if (!keyId || !keySecret) return null;
+  return new Razorpay({ key_id: keyId, key_secret: keySecret });
+};
+
 /**
- * Create a Razorpay payment order for overtime settlement
+ * Create a Razorpay payment order using the official Razorpay Node SDK.
+ * By default `amount` is in INR (e.g. booking settlement); pass `amountIsPaise: true`
+ * for standard `/api/create-order` calls that supply paise directly.
  */
-export const createPaymentOrder = async ({ amount, receiptNumber, bookingCode, notes = {} }) => {
+export const createPaymentOrder = async ({
+  amount,
+  currency = 'INR',
+  receiptNumber,
+  receipt,
+  bookingCode,
+  notes = {},
+  amountIsPaise = false
+}) => {
   if (!isGatewayConfigured()) {
     return {
       success: false,
+      statusCode: 503,
       gatewayConfigured: false,
       message: 'Payment gateway is not configured on this server.'
     };
   }
 
-  const amountInPaise = Math.round(Number(amount) * 100);
-  if (!amountInPaise || amountInPaise <= 0) {
+  const numericAmount = Number(amount);
+  const amountInPaise = amountIsPaise
+    ? Math.round(numericAmount)
+    : Math.round(numericAmount * 100);
+
+  if (!Number.isFinite(amountInPaise) || amountInPaise < 100) {
     return {
       success: false,
+      statusCode: 400,
       gatewayConfigured: true,
-      message: 'Invalid payment amount.'
+      message: 'Invalid payment amount. Minimum order amount is 100 paise (₹1.00).'
     };
   }
 
-  const keyId = process.env.RAZORPAY_KEY_ID;
-  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  const keyId = getRazorpayKeyId();
+  const orderReceipt = String(receipt || receiptNumber || `REC_${Date.now()}`).slice(0, 40);
+  const orderCurrency = String(currency || 'INR').toUpperCase();
+  const orderNotes = {
+    ...(bookingCode ? { bookingCode } : {}),
+    ...notes
+  };
 
-  // Attempt real Razorpay API call if network allows
   try {
-    const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-    const response = await fetch('https://api.razorpay.com/v1/orders', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': authHeader
-      },
-      body: JSON.stringify({
-        amount: amountInPaise,
-        currency: 'INR',
-        receipt: (receiptNumber || `REC_${Date.now()}`).slice(0, 40),
-        notes: {
-          bookingCode: bookingCode || '',
-          ...notes
-        }
-      })
+    const razorpay = getRazorpayClient();
+    const order = await razorpay.orders.create({
+      amount: amountInPaise,
+      currency: orderCurrency,
+      receipt: orderReceipt,
+      notes: orderNotes
     });
 
-    if (response.ok) {
-      const data = await response.json();
-      return {
-        success: true,
-        gatewayConfigured: true,
-        orderId: data.id,
-        amount: data.amount / 100,
-        amountInPaise: data.amount,
-        currency: data.currency || 'INR',
-        keyId
-      };
-    }
-  } catch (netErr) {
-    // If running in sandbox/offline test mode without external internet
-    // generate an authentic format Razorpay order ID
-    if (process.env.GPS_GATE_TEST_MODE === 'true' || process.env.NODE_ENV === 'test') {
+    return {
+      success: true,
+      gatewayConfigured: true,
+      order_id: order.id,
+      orderId: order.id,
+      amount: order.amount / 100,
+      amountInPaise: order.amount,
+      currency: order.currency || orderCurrency,
+      receipt: order.receipt || orderReceipt,
+      keyId
+    };
+  } catch (err) {
+    const sdkStatusCode = err?.statusCode;
+    const isMockTestMode =
+      (process.env.GPS_GATE_TEST_MODE === 'true' || process.env.NODE_ENV === 'test') &&
+      keyId.startsWith('rzp_test_mock');
+
+    if (isMockTestMode) {
       const simulatedOrderId = `order_${crypto.randomBytes(10).toString('hex')}`;
       return {
         success: true,
         gatewayConfigured: true,
+        order_id: simulatedOrderId,
         orderId: simulatedOrderId,
-        amount: Number(amount),
+        amount: amountInPaise / 100,
         amountInPaise,
-        currency: 'INR',
+        currency: orderCurrency,
+        receipt: orderReceipt,
         keyId
       };
     }
+
+    if (sdkStatusCode === 401) {
+      return {
+        success: false,
+        statusCode: 401,
+        gatewayConfigured: true,
+        message: err?.error?.description || 'Razorpay authentication failed. Verify RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.'
+      };
+    }
+
+    const errorMessage =
+      err?.error?.description ||
+      err?.message ||
+      'Payment gateway rejected order creation.';
+
     return {
       success: false,
+      statusCode: 500,
       gatewayConfigured: true,
-      message: `Failed to communicate with payment gateway: ${netErr.message}`
+      message: `Failed to create payment order: ${errorMessage}`
     };
   }
-
-  // Fallback for isolated test mode
-  if (process.env.GPS_GATE_TEST_MODE === 'true' || process.env.NODE_ENV === 'test') {
-    const simulatedOrderId = `order_${crypto.randomBytes(10).toString('hex')}`;
-    return {
-      success: true,
-      gatewayConfigured: true,
-      orderId: simulatedOrderId,
-      amount: Number(amount),
-      amountInPaise,
-      currency: 'INR',
-      keyId
-    };
-  }
-
-  return {
-    success: false,
-    gatewayConfigured: true,
-    message: 'Payment gateway rejected order creation.'
-  };
 };
 
 /**

@@ -94,7 +94,7 @@ export default function ExitPaymentModal({
 
       // 3. Open Razorpay Checkout modal
       const options = {
-        key: order.keyId || calculation.razorpayKeyId,
+        key: order.keyId || calculation.razorpayKeyId || import.meta.env.VITE_RAZORPAY_KEY_ID,
         amount: order.amountInPaise,
         currency: order.currency || 'INR',
         name: 'AI ParkSlot',

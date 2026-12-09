@@ -11,6 +11,7 @@ import aiRoutes from './routes/aiRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
 import gateRoutes from './routes/gateRoutes.js';
 import receiptRoutes from './routes/receiptRoutes.js';
+import paymentRoutes from './routes/paymentRoutes.js';
 import { seedDatabase } from './seed/seedData.js';
 
 import path from 'path';
@@ -78,7 +79,14 @@ app.get('/api/health', (req, res) => {
 
 // Guard API routes: return clean JSON 503 if database is disconnected instead of unhandled timeouts
 app.use('/api', (req, res, next) => {
-  if (req.path === '/health' || req.path === '/ai/chat') return next();
+  if (
+    req.path === '/health' ||
+    req.path === '/ai/chat' ||
+    req.path === '/create-order' ||
+    req.path === '/verify-payment'
+  ) {
+    return next();
+  }
   if (mongoose.connection.readyState !== 1) {
     console.error(`[AI Database Error] operation=api_guard path=${req.path} readyState=${mongoose.connection.readyState} message="Database connection unavailable"`);
     return res.status(503).json({
@@ -91,6 +99,7 @@ app.use('/api', (req, res, next) => {
 });
 
 // Mount Routes
+app.use('/api', paymentRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/venues', venueRoutes);
 app.use('/api/slots', slotRoutes);

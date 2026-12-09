@@ -975,6 +975,63 @@ async function runReceiptExitTests() {
     const slot2After = await Slot.findById(payExitSlot2._id);
     assert(slot2After.status === 'vacant', 'Slot 2 released to vacant after cash-confirmed exit');
 
+    // 12. Standard Razorpay Checkout endpoints (/api/create-order & /api/verify-payment)
+    const lowAmtOrderRes = await fetch(`${BASE_URL}/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amount: 50, currency: 'INR', receipt: 'rec_low' })
+    });
+    assert(lowAmtOrderRes.status === 400, 'POST /api/create-order rejects amount < 100 paise (HTTP 400)');
+
+    const stdOrderRes = await fetch(`${BASE_URL}/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amount: 15000, currency: 'INR', receipt: 'rec_std_01' })
+    });
+    const stdOrderData = await stdOrderRes.json();
+    assert(
+      stdOrderRes.status === 200 &&
+      stdOrderData.success &&
+      Boolean(stdOrderData.order_id) &&
+      stdOrderData.amount === 15000 &&
+      stdOrderData.currency === 'INR',
+      'POST /api/create-order returns { order_id, amount, currency } for valid >= 100 paise order'
+    );
+
+    const stdMissingVerifyRes = await fetch(`${BASE_URL}/verify-payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ razorpay_order_id: stdOrderData.order_id })
+    });
+    assert(stdMissingVerifyRes.status === 400, 'POST /api/verify-payment rejects missing fields (HTTP 400)');
+
+    const stdBadSigVerifyRes = await fetch(`${BASE_URL}/verify-payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        razorpay_order_id: stdOrderData.order_id,
+        razorpay_payment_id: 'pay_std_test_01',
+        razorpay_signature: 'invalid_signature_hex'
+      })
+    });
+    assert(stdBadSigVerifyRes.status === 400, 'POST /api/verify-payment rejects mismatched signature (HTTP 400)');
+
+    const stdValidSig = generateTestSignature(stdOrderData.order_id, 'pay_std_test_01', keySecret);
+    const stdGoodVerifyRes = await fetch(`${BASE_URL}/verify-payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        razorpay_order_id: stdOrderData.order_id,
+        razorpay_payment_id: 'pay_std_test_01',
+        razorpay_signature: stdValidSig
+      })
+    });
+    const stdGoodVerifyData = await stdGoodVerifyRes.json();
+    assert(
+      stdGoodVerifyRes.status === 200 && stdGoodVerifyData.success && stdGoodVerifyData.verified === true,
+      'POST /api/verify-payment verifies genuine HMAC-SHA256 signature (HTTP 200)'
+    );
+
   } catch (error) {
     console.error('❌ Test suite runtime error:', error);
     process.exitCode = 1;
